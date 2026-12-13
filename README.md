@@ -4,15 +4,7 @@ An unofficial native PS3 port of [Barony v5.0.2](https://github.com/TurningWheel
 
 **Source only.** You need your own compatible copy of Barony for the maps, models, textures, music and other game data. This repository includes a data preparation utility. It contains no commercial game files, Sony SDK, signed executable or installable package.
 
-[Build the port](docs/BUILD.md) · [Prepare your data](docs/PLAY.md) · [Controls](docs/PLAY.md#dualshock-3-controls) · [Developer console](tools/ps3/devtool) · [Licenses](licenses/README.md)
-
-## PS3 update 1.05
-
-- The death camera starts while the PS3 removes the character save. If you press Restart early, the grave stays on screen until the game verifies the deletion.
-- Pressing Cross at the title opens the menu while settings finish saving. Continue still checks the selected save before loading.
-- Button prompts default to PlayStation. Press a keyboard key to switch prompts and use the controller to switch back.
-- Festive Content now changes the music and sound effects along with the visuals.
-- The optional [PC developer console](tools/ps3/devtool) shows live logs, frame times, memory use and hitch reports. It can save logs, capture screenshots and send game commands, including `/xmb`. [Enable it at build time](docs/BUILD.md#optional-developer-console) for use on an isolated link.
+[Build the port](docs/BUILD.md) · [Prepare your data](docs/PLAY.md) · [Controls](docs/PLAY.md#dualshock-3-controls) · [Developer console](tools/ps3/devtool) · [Changelog](CHANGELOG.md) · [Licenses](licenses/README.md)
 
 ## What works so far
 
