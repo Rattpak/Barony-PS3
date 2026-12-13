@@ -17,7 +17,7 @@ These observations come from development builds on a physical PS3 running DEX fi
 | Audio | Stereo output with streamed music and effects. A listener confirmed clear music and menu sounds on the console. |
 | Saves | Tested a cold reload, death, deletion of both save copies, score recording and restart. The death camera keeps moving while the save updates. Some profile operations still pause play. |
 | Controllers | DualShock 3 input uses Barony's controller bindings. Two virtual controllers exercised split screen. Extended play with two physical pads needs testing. |
-| Networking | A matching Windows reference build and PS3 each hosted a two-player LAN session. Coverage includes joining, movement and disconnecting. Internet play, Steam matchmaking and compatibility with the retail Steam client are unsupported. |
+| Networking | A matching Windows build and PS3 each hosted a two-player LAN session. The [ZeroTier relay](tools/ps3/devtool/README.md#join-a-friends-pc-game-over-zerotier) passed local tests with simulated players. A live session with a retail PC host still needs testing. Steam matchmaking is unavailable. |
 
 ## Where to start in the code
 

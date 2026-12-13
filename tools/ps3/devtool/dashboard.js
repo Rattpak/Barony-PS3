@@ -13,6 +13,7 @@ let capturing=false, lastIncident="", captureTimer;
 const commands=[];
 
 function plot() {
+  if($("consolePanel").hidden) return;
   const samples=(snapshot?.samples || []).filter(([age]) => age<=seconds);
   const values=samples.map(sample => sample[1]);
   text("window", seconds+"s");
@@ -135,10 +136,12 @@ function show(data) {
   text("build",s.build ? s.build+" build" : "");
   text("session",s.session ? "Session "+s.session : "");
   text("freshness",data.age==null ? "" : "Last sample "+fmt(data.age,1)+"s ago");
-  incidents(data);
-  plot();
   permissions();
-  if (!paused && (data.events.length || !$("entries").firstChild)) renderLog();
+  if(!$("consolePanel").hidden) {
+    incidents(data);
+    plot();
+    if (!paused && (data.events.length || !$("entries").firstChild)) renderLog();
+  }
   const reply=data.results.at(-1);
   if (reply && reply.n>resultId) {
     resultId=reply.n;
@@ -211,6 +214,7 @@ function updateFollow() {
 }
 
 function trackScroll() {
+  if($("consolePanel").hidden) return;
   const bottom=atEnd($("entries"));
   if (following===bottom) return;
   following=bottom;
@@ -316,12 +320,115 @@ async function screenshot() {
   }
 }
 
+let relay, relayTimer, relayRequest=0, relayAction="", relayProblem="", editedHost=false;
+function showRelay() {
+  const demo=config?.demo, on=!!relay?.running, host=$("relayHost"), toggle=$("relayToggle");
+  const disabled=!config || demo || !relay || !!relayAction;
+  visible("relayBadge",on);
+  const state=demo ? "Simulation · UDP disabled" : relayAction==="start" ? "Checking ZeroTier…" :
+    relayAction==="stop" ? "Stopping…" : relay?.state || (relay===null ? "Status unavailable" : "Checking…");
+  if($("relayState").textContent!==state) text("relayState",state);
+  $("relayState").classList.toggle("active",on);
+  host.disabled=disabled || on;
+  if(relay?.host && (on || !editedHost) && host.value!==relay.host) host.value=relay.host;
+  toggle.disabled=disabled || (!on && !host.value.trim());
+  toggle.classList.toggle("stop",on);
+  text("relayToggle",on ? "Stop relay" : "Start relay");
+  const error=relayProblem || relay?.error || "";
+  if($("relayError").textContent!==error) text("relayError",error);
+  visible("relayError",!!error);
+  text("relayLocal",relay?.local || null);
+  text("relayClient",relay?.client_port ? "10.1.1.2:"+relay.client_port : null);
+  for(const key of ["up_packets","up_bytes","down_packets","down_bytes"]) text(key,fmt(relay?.[key]));
+  for(const key of ["last_up","last_down"]) {
+    const age=relay?.[key];
+    text(key,age==null ? null : age<1 ? "<1 s ago" : fmt(Math.floor(age))+" s ago");
+  }
+}
+
+// A slow interface lookup must never delay the console or its telemetry.
+// Ignore a GET that finishes after a newer start/stop request.
+async function updateRelay(action="") {
+  if(relayAction) return;
+  clearTimeout(relayTimer);
+  const request=++relayRequest;
+  if(!config || config.demo) { relay=undefined;showRelay();return; }
+  const options={signal:AbortSignal.timeout(action ? 15000 : 2500)};
+  if(action) {
+    const body={action};
+    if(action==="start") body.host=$("relayHost").value.trim();
+    options.method="POST";
+    options.headers={"Content-Type":"application/json","X-Barony-Token":config.token};
+    options.body=JSON.stringify(body);
+    relayAction=action;relayProblem="";showRelay();
+  }
+  try {
+    const res=await fetch("/api/relay",options);
+    const data=await res.json();
+    if(request!==relayRequest) return;
+    if(res.ok) relay=data;
+    else if(res.status===404) {
+      // An already running pre-relay server can serve updated UI files.
+      relay=null;
+      relayProblem="Restart Barony Dev Tool.cmd to load the integrated Network tab.";
+    }
+    else if(action) relayProblem=data.error;
+    else throw Error();
+  } catch {
+    if(request!==relayRequest) return;
+    relay=null;
+    if(action) relayProblem="Request interrupted. Check the relay state before retrying.";
+  }
+  relayAction="";
+  showRelay();
+  if(!$("networkPanel").hidden || relay?.running)
+    relayTimer=setTimeout(updateRelay,$("networkPanel").hidden ? 5000 : 1000);
+}
+
+$("relayHost").oninput=()=>{editedHost=true;relayProblem="";showRelay();};
+$("relayForm").onsubmit=e=>{
+  e.preventDefault();
+  if(!$("relayToggle").disabled) updateRelay(relay.running ? "stop" : "start");
+};
+
+let logTop=0;
+function switchView(tab) {
+  const network=tab.id==="networkTab";
+  if(network===$("consolePanel").hidden) return;
+  const box=$("entries");
+  if(network) logTop=box.scrollTop;
+  for(const button of $("views").children) {
+    const active=button===tab;
+    button.setAttribute("aria-selected",String(active));
+    button.tabIndex=active ? 0 : -1;
+    visible(button.getAttribute("aria-controls"),active);
+  }
+  history.replaceState(null,"",network ? "#network" : "/");
+  if(network) updateRelay();
+  else {
+    box.scrollTop=following ? box.scrollHeight : logTop;
+    if(!paused) renderLog();
+    if(snapshot) incidents(snapshot);
+    plot();
+  }
+}
+for(const tab of $("views").children) tab.onclick=()=>switchView(tab);
+window.onhashchange=()=>switchView($(location.hash==="#network" ? "networkTab" : "consoleTab"));
+$("views").onkeydown=e=>{
+  if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
+  e.preventDefault();
+  const network=e.key==="End" || (e.key!=="Home" && $("networkPanel").hidden);
+  const tab=$(network ? "networkTab" : "consoleTab");
+  switchView(tab);tab.focus();
+};
+
 async function poll() {
   try {
     if (!config) {
       const res=await fetch("/api/config",{signal:AbortSignal.timeout(2500)});
       if(!res.ok) throw Error();
       config=await res.json();
+      updateRelay();
       visible("demo",config.demo);
       if(config.demo) text("route","Local simulation · UDP disabled");
       $("commands").replaceChildren();
@@ -343,6 +450,7 @@ async function poll() {
     show(snapshot);
   } catch {
     config=null;snapshot=null;
+    showRelay();
     text("status","Disconnected");$("connection").className="lost";
     text("notice","Local dashboard server unavailable. Reconnecting…");visible("notice",true);
     permissions();
@@ -366,7 +474,7 @@ $("cmd").onkeydown=e=>{
   $("cmd").value=commands[historyIndex] || "";permissions();
 };
 document.onkeydown=e=>{
-  if(e.key==="/" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.target.matches("input,select")){
+  if(!$("consolePanel").hidden && e.key==="/" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.target.matches("input,select")){
     e.preventDefault();$("cmd").focus();
   }
 };
@@ -396,10 +504,12 @@ $("category").onchange=$("filter").oninput=()=>{
   renderLog(true);
 };
 new ResizeObserver(()=>{
+  if($("consolePanel").hidden) return;
   const box=$("entries");
   if(following) box.scrollTop=box.scrollHeight;
   else trackScroll();
 }).observe($("entries"));
 new ResizeObserver(plot).observe($("chart").parentElement);
 outcome("empty","");
+if(location.hash==="#network") switchView($("networkTab"));
 permissions();poll();

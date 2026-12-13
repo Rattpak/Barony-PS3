@@ -54,6 +54,10 @@ These are the default bindings. After a controller reconnects, press Cross or St
 
 Some prompts show the touchpad and Options icons for Select and Start. The current virtual controller bridge does not provide rumble.
 
-## Multiplayer limits
+## Multiplayer
 
-The experimental direct LAN path assumes a matching Windows reference build at `10.1.1.1` and the PS3 at `10.1.1.2` on an isolated local network. Those addresses are compiled into the adapter, menus and test harness. The port has no Steam invite or Internet matchmaking support. Owning the Steam version supplies the game data, but does not make a retail Steam session compatible.
+The PS3 uses `10.1.1.2` and connects only to `10.1.1.1` on the dedicated link. For local co-op, run the matching Windows reference build at `10.1.1.1` and join the lobby before the host starts the game.
+
+To try joining a friend's PC lobby over ZeroTier, follow the [dev tool instructions](../tools/ps3/devtool/README.md#join-a-friends-pc-game-over-zerotier). Enter your friend's ZeroTier address in the PC tool. On PS3, use Direct Connect with `10.1.1.1:57165`. The relay works independently of the optional PS3 command interface.
+
+The relay has only been tested with simulated players on one PC. Compatibility with the retail Steam client still needs testing. Steam invites and matchmaking are unavailable.

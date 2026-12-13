@@ -1,5 +1,9 @@
 # PS3 changelog
 
+## Unreleased
+
+- Added a [Network tab](tools/ps3/devtool/README.md#join-a-friends-pc-game-over-zerotier) to the PC dev tool. It can relay a PS3 Direct Connect session to a PC hosting a LAN game over ZeroTier.
+
 ## 1.07
 
 - Increased the RSX command buffer and skipped hidden faces on large voxel models.

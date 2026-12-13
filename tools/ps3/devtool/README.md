@@ -1,6 +1,6 @@
 # Barony PS3 developer console
 
-For a live connection, [build with the developer console enabled](../../../docs/BUILD.md#optional-developer-console). The default build leaves it off. You can try the offline demo without a PS3.
+For live stats, screenshots and commands, [build with the developer console enabled](../../../docs/BUILD.md#optional-developer-console). The default build leaves it off. The [Network tab](#join-a-friends-pc-game-over-zerotier) only needs Direct Connect on the PS3.
 
 Double-click **Barony Dev Tool.cmd** on Windows. Leave its console open
 while you play. It launches a dashboard in your browser and waits for
@@ -20,7 +20,21 @@ python -B tools/ps3/devtool/dashboard.py --demo --open
 python -B -m unittest discover -s tools/ps3/devtool -v
 ```
 
-The demo displays a **Simulation** badge and generates telemetry in memory. Commands produce simulated replies without changing gameplay. The demo and live server share one HTTP port, so stop one before starting the other. The tests use an ephemeral loopback HTTP listener and an in-memory substitute for the UDP socket.
+The demo displays a **Simulation** badge and generates telemetry in memory. Commands produce simulated replies without changing gameplay. The game relay is disabled. The demo and live server share one HTTP port, so stop one before starting the other. The tests use in-memory messages and ephemeral loopback sockets.
+
+## Join a friend's PC game over ZeroTier
+
+Use **Network** on the Windows PC connected to your PS3. Your friend runs Barony on their PC. The relay PC only needs the dev tool and ZeroTier. No PS3 update is needed for a build with Direct Connect.
+
+1. Put both PCs on the same private ZeroTier network and IPv4 subnet. Ask for your friend's **ZeroTier IPv4 address**.
+2. Have your friend open **Host LAN Game** in Barony v5.0.2 on UDP port **57165** and stay in the lobby.
+3. On your PC open **Network**, enter their address without a port and select **Start relay**. Wait for **Waiting for PS3**.
+4. On PS3 use **Direct Connect** to join **10.1.1.1:57165**. Once your character appears in the lobby, the host can start the game.
+5. Keep the PC tool running while playing. You can use **Console** or close the browser tab. After leaving the game, choose **Stop relay**. Stopping the relay during co-op disconnects the PS3 from the host.
+
+**Waiting for PS3** means no recent game traffic from the console. Check the join address and port. **Waiting for host** after joining means the PS3 sent a request and the tool has yet to receive a Barony reply. Check the friend's address, version and LAN lobby, then retry Direct Connect. The tool never resends a join automatically. **Two-way traffic** reports recent packets in both directions. The lobby itself confirms whether Barony accepted the player.
+
+The relay starts off. On Start it checks the Windows routes, binds the PS3 side to `10.1.1.1:57165` and uses the selected ZeroTier interface for one host on port 57165. A local Barony LAN host can occupy the same port. Stop that host before using the relay. Telemetry, console commands and screenshots stay on the dedicated link. The tool changes no routes, adapters or firewall rules. It keeps the address and counters in memory until the tool exits.
 
 ## Live connection
 
@@ -28,7 +42,7 @@ Run a Barony PS3 build containing the developer bridge. The PC must own `10.1.1.
 
 The page shows **Connected** after receiving frame statistics. After three seconds without a sample it displays **Offline**, retains the last reported values and disables command submission. A new console session clears the performance chart. The event log spans sessions while the server runs.
 
-Use the dedicated private link. The game protocol uses UDP with fixed endpoints and a session identifier. It provides no transport encryption or authentication. The HTTP server binds only to IPv4 loopback. Submission requires the local origin, matching host, a per-process request token and the active game session.
+Use the dedicated private link. The developer protocol uses UDP with fixed endpoints and a session identifier. It provides no transport encryption or authentication. The HTTP server binds only to IPv4 loopback. Submissions require the local origin, matching host and a per-process request token. Game commands and screenshots also require the active game session.
 
 ## Reading the dashboard
 

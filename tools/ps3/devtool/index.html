@@ -16,10 +16,14 @@
         <h1>Barony</h1>
         <span>PS3 developer console</span>
       </div>
+      <div class="switch" id="views" role="tablist" aria-label="Developer tools">
+        <button type="button" role="tab" id="consoleTab" aria-selected="true" aria-controls="consolePanel">Console</button>
+        <button type="button" role="tab" id="networkTab" aria-selected="false" aria-controls="networkPanel" tabindex="-1">Network<span id="relayBadge" hidden>On</span></button>
+      </div>
       <div class="toolbar">
         <span id="captureStatus" role="status"></span>
         <span id="demo" hidden>Simulation</span>
-        <div id="connection" role="status"><span id="status">Waiting</span></div>
+        <div id="connection" role="status" title="PS3 telemetry"><span id="status">Waiting</span></div>
         <button id="screenshot" type="button" disabled>Screenshot</button>
       </div>
     </div>
@@ -39,7 +43,7 @@
         <div><label>MP</label><b id="mp">—</b></div>
       </div>
     </section>
-    <div class="dashboard">
+    <div class="dashboard" id="consolePanel" role="tabpanel" aria-labelledby="consoleTab">
       <section class="panel chart">
         <div class="head">
           <h2>Frame rate</h2>
@@ -114,6 +118,42 @@
           </div>
           <div id="hitches" aria-label="Recent hitch events" tabindex="0"></div>
         </div>
+      </section>
+    </div>
+    <div id="networkPanel" role="tabpanel" aria-labelledby="networkTab" hidden>
+      <section class="panel">
+        <div class="head"><h2>Barony UDP relay</h2><span id="relayState" role="status">Checking…</span></div>
+        <form id="relayForm">
+          <label for="relayHost">Friend’s ZeroTier IPv4</label>
+          <div class="relayTarget">
+            <input id="relayHost" placeholder="Host address" maxlength="64" autocomplete="off" spellcheck="false" required disabled>
+            <span>:57165</span>
+            <button id="relayToggle" type="submit" disabled>Start relay</button>
+          </div>
+          <div id="relayError" class="error" role="alert" hidden></div>
+        </form>
+        <dl class="endpoints">
+          <div><dt>PS3 join address</dt><dd>10.1.1.1:57165</dd></div>
+          <div><dt>This PC · ZeroTier</dt><dd id="relayLocal">—</dd></div>
+          <div><dt>PS3 client</dt><dd id="relayClient">—</dd></div>
+        </dl>
+        <table aria-label="Forwarded game traffic">
+          <thead><tr><th>Direction</th><th>Packets</th><th>Bytes</th><th>Last packet</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">PS3 → Host</th><td id="up_packets">—</td><td id="up_bytes">—</td><td id="last_up">—</td></tr>
+            <tr><th scope="row">Host → PS3</th><td id="down_packets">—</td><td id="down_bytes">—</td><td id="last_down">—</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <section class="panel">
+        <div class="head"><h2>Join a PC host</h2><span class="eyebrow">Barony v5.0.2</span></div>
+        <ol>
+          <li>Connect both PCs to the same ZeroTier subnet.</li>
+          <li>Have your friend choose <strong>Host LAN Game</strong> on UDP port <strong>57165</strong> and wait in the lobby.</li>
+          <li>Enter their ZeroTier IPv4 here and select <strong>Start relay</strong>.</li>
+          <li>On PS3, choose <strong>Direct Connect</strong> and join <strong>10.1.1.1:57165</strong>.</li>
+        </ol>
+        <p>Keep the dev tool running until you leave the game. You can switch back to Console while you play.</p>
       </section>
     </div>
     <footer>

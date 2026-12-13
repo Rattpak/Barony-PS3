@@ -11,6 +11,7 @@ import webbrowser
 
 import capture
 from bridge import Bridge, COMMANDS, RANGES, CHEATS, live
+from relay import Relay, RelayError
 
 HTTP = ("127.0.0.1", 57170)
 ASSETS = {"index.html": "text/html", "dashboard.css": "text/css", "dashboard.js": "text/javascript"}
@@ -69,13 +70,15 @@ class Handler(BaseHTTPRequestHandler):
                                           cheats=CHEATS, demo=self.server.bridge.demo))
         if self.path == "/api/log":
             return self.respond(200, self.server.bridge.export(), "text/plain", download=True)
+        if self.path == "/api/relay":
+            return self.respond(200, self.server.relay.snapshot())
         state = re.fullmatch(r"/api/state\?after=([0-9]{1,20})", self.path)
         if state:
             return self.respond(200, self.server.bridge.snapshot(int(state[1])))
         self.respond(404, {"error": "Not found."})
 
     def do_POST(self):
-        if self.path not in ("/api/command", "/api/screenshot"):
+        if self.path not in ("/api/command", "/api/screenshot", "/api/relay"):
             return self.respond(404, {"error": "Not found."})
         length = self.headers.get("Content-Length", "")
         if ("Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length") != [length]
@@ -96,6 +99,18 @@ class Handler(BaseHTTPRequestHandler):
             msg = json.loads(body.decode("utf-8"))
         except ValueError:
             msg = None
+        if self.path == "/api/relay":
+            if self.server.bridge.demo:
+                return self.respond(409, {"error": "The relay is disabled in simulation."})
+            if msg == {"action": "stop"}:
+                return self.respond(200, self.server.relay.stop())
+            if not isinstance(msg, dict) or set(msg) != {"action", "host"} or msg["action"] != "start":
+                return self.respond(400, {"error": "Expected a host to start the relay or a stop request."})
+            try:
+                state = self.server.relay.start(msg["host"])
+            except RelayError as exc:
+                return self.respond(400, {"error": str(exc)})
+            return self.respond(200, state)
         if self.path == "/api/screenshot":
             if not isinstance(msg, dict) or set(msg) != {"session"}:
                 return self.respond(400, {"error": "Expected the active session."})
@@ -136,6 +151,7 @@ def server(bridge, port=HTTP[1]):
     http.authority = f"{HTTP[0]}:{http.server_port}"
     http.token = secrets.token_hex(24)
     http.bridge = bridge
+    http.relay = Relay()
     http.assets = {("/" if name == "index.html" else "/" + name): (ROOT / name, mime)
                    for name, mime in ASSETS.items()}
     return http
@@ -170,6 +186,7 @@ def main():
             pass
         finally:
             stop.set()
+            http.relay.stop()
             worker.join(1)
 
 
