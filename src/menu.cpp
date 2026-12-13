@@ -58,6 +58,7 @@
 #include "ui/Font.hpp"
 #include "ui/MainMenu.hpp"
 #include "ui/Image.hpp"
+#include "ui/LoadingScreen.hpp"
 
 #ifdef STEAMWORKS
 //Helper func. //TODO: Bugger.
@@ -8579,6 +8580,7 @@ void doQuitGame() {
 }
 
 void doNewGame(bool makeHighscore) {
+	presentLevelTransition(0);
 	bool bWasOnMainMenu = intro;
 	introstage = 1;
 	fadefinished = false;
@@ -8867,6 +8869,7 @@ void doNewGame(bool makeHighscore) {
 	}
 #endif
 
+	presentLevelTransition(20);
 	SaveGameInfo saveGameInfo;
 	if (loadingsavegame) {
 		saveGameInfo = getSaveGameInfo(multiplayer == SINGLE);
@@ -9015,6 +9018,7 @@ void doNewGame(bool makeHighscore) {
 		}
 		lastEntityUIDs = entity_uids;
 		numplayers = 0;
+		presentLevelTransition(35);
 		int checkMapHash = -1;
 		if ( loadingmap == false )
 		{
@@ -9065,6 +9069,7 @@ void doNewGame(bool makeHighscore) {
 				generateDungeon(maptoload, mapseed);
 			}
 		}
+		presentLevelTransition(60);
 		assignActions(&map);
 
 		if ( !loadingsavegame && challengeRunCustomStartLevel == "minetown" )
@@ -9097,6 +9102,7 @@ void doNewGame(bool makeHighscore) {
 		generatePathMaps();
         clearChunks();
         createChunks();
+		presentLevelTransition(80);
 
 		achievementObserver.updateData();
 
@@ -9418,6 +9424,7 @@ void doNewGame(bool makeHighscore) {
 		lastEntityUIDs = entity_uids;
 		numplayers = 0;
 
+		presentLevelTransition(35);
 		int checkMapHash = -1;
 		if ( loadingmap == false )
 		{
@@ -9468,10 +9475,12 @@ void doNewGame(bool makeHighscore) {
 				generateDungeon(maptoload, local_rng.rand());
 			}
 		}
+		presentLevelTransition(60);
 		assignActions(&map);
 		generatePathMaps();
         clearChunks();
         createChunks();
+		presentLevelTransition(80);
 
 		node_t* nextnode;
 		for ( node_t* node = map.entities->first; node != nullptr; node = nextnode )
@@ -9694,7 +9703,9 @@ void doNewGame(bool makeHighscore) {
 		}
 	}
 #ifdef BARONY_PS3
+	presentLevelTransition(95);
 	barony::storage::saveProgress(true);
+	presentLevelTransition(100);
 #else
 	Compendium_t::Events_t::writeItemsSaveData();
 	Compendium_t::writeUnlocksSaveData();
@@ -9736,6 +9747,7 @@ void doEndgameOnDisconnect()
 	introstage = 1;
 	intro = true;
 
+	presentLevelTransition(0);
 	// load menu level
 	int menuMapType = 0;
 	if ( victory == 3 || victory == 4 || victory == 5 )
@@ -9763,6 +9775,7 @@ void doEndgameOnDisconnect()
 	numplayers = 0;
 	assignActions(&map);
 	generatePathMaps();
+	presentLevelTransition(100);
 
 	gamePaused = false;
 	if ( !victory )
@@ -9773,6 +9786,7 @@ void doEndgameOnDisconnect()
 }
 
 void doEndgame(bool saveHighscore, bool onServerDisconnect) {
+	if ( !onServerDisconnect ) presentLevelTransition(0);
 	int c, x;
 	bool endTutorial = false;
 	bool localScores = gameModeManager.allowsHiscores();
@@ -10183,6 +10197,7 @@ void doEndgame(bool saveHighscore, bool onServerDisconnect) {
 		deleteSaveGame(multiplayer);
 	}
 
+	if ( !onServerDisconnect ) presentLevelTransition(40);
 	Compendium_t::Events_t::writeItemsSaveData();
 	Compendium_t::writeUnlocksSaveData();
 
@@ -10330,6 +10345,7 @@ void doEndgame(bool saveHighscore, bool onServerDisconnect) {
 
 	if ( !onServerDisconnect )
 	{
+		presentLevelTransition(75);
 		// load menu level
 		int menuMapType = 0;
 		if ( victory == 3 || victory == 4 || victory == 5 )
@@ -10389,6 +10405,7 @@ void doEndgame(bool saveHighscore, bool onServerDisconnect) {
 #ifdef LOCAL_ACHIEVEMENTS
 	LocalAchievements_t::writeToFile();
 #endif
+	if ( !onServerDisconnect ) presentLevelTransition(100);
 }
 
 void doIntro() {

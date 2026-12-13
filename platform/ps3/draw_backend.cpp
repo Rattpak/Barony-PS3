@@ -606,6 +606,42 @@ void profileFrame(unsigned tick,bool menu) {
     cost={};
 }
 #endif
+// Image::draw uses a unit rectangle, a diagonal scale and an orthographic
+// projection. Resolve its four corners directly. Preserve the original
+// triangle order, sampler and hardware viewport (including split screen).
+bool imageQuad(Rect src, Rect dst, int tw, int th, int w, int h) {
+    if(pick || !tw || !th || !w || !h) return false;
+    const auto shader=ctx.programs.find(ctx.program);
+    if(shader==ctx.programs.end() || shader->second.kind!=Pipeline::Image) return false;
+    const auto& u=shader->second.u;
+    if(u[Tex][0]!=0) return false;
+    Texture* t=findTexture(ctx.units[0]);
+    if(!t || !t->w || t->depth) return false;
+#ifdef BARONY_PS3_DEBUG_PROFILE
+    DrawCost profile(Pipeline::Image,6);
+#endif
+    if(!syncTexture(*t)) { fail(GL_INVALID_OPERATION); return true; }
+    if(!t->rgba.empty()) Bytes{}.swap(t->rgba);
+    State s=currentState();
+    s.texture=t->device;
+    s.linear=t->linear;
+    s.repeat=t->repeat;
+    s.alphaTest=false;
+    const auto& c=u[Color];
+    const float sx=2.f/w, sy=2.f/h;
+    const float left=dst.x*sx-1.f, right=(float(dst.x)+dst.w)*sx-1.f;
+    const float top=(float(h)-dst.y)*sy-1.f, bottom=(float(h)-dst.y-dst.h)*sy-1.f;
+    const float u0=float(src.x)/tw, u1=u0+float(src.w)/tw;
+    const float v0=float(src.y)/th, v1=v0+float(src.h)/th;
+    const auto vertex=[&](float x,float y,float a,float b){
+        return gpu::Vertex{x,y,0,1,a,t->target ? 1.f-b : b,c[0],c[1],c[2],c[3]};
+    };
+    const auto bl=vertex(left,bottom,u0,v1), tr=vertex(right,top,u1,v0);
+    const gpu::Vertex quad[]={bl,vertex(right,bottom,u1,v1),tr,bl,tr,vertex(left,top,u0,v0)};
+    if(!gpu::draw(s,quad,6)) fail(GL_INVALID_OPERATION);
+    return true;
+}
+
 void submit(GLenum mode, GLint first, GLsizei count) {
     if(first<0||count<0){fail(GL_INVALID_VALUE);return;}
     if(!count) return;

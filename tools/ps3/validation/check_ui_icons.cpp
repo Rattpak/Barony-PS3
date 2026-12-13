@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <unordered_map>
+#include <vector>
 
 // This fixture only uploads and reads surfaces, without starting game shaders.
 void printlog(const char*, ...) {}
@@ -68,7 +69,7 @@ int main(int, char** argv) {
     barony::ui::endFrame();
     const auto feedbackStart = stats;
     barony::ui::warmFeedback();
-    const auto warmed = stats;
+    auto warmed = stats;
     constexpr auto feedbackCount = std::size(barony::ui::commonFeedback);
     CHECK(warmed.residents == feedbackStart.residents + feedbackCount);
     for (const auto* path : barony::ui::commonFeedback) {
@@ -103,6 +104,10 @@ int main(int, char** argv) {
         group.rsx += barony::gpu::detail::storage(surf->w, surf->h, false).bytes;
         return true;
     };
+    Footprint header;
+    for (const char* part : {"TL", "T", "TR"})
+        CHECK(cached(std::string("*#images/ui/Inventory/tooltips/Hover_") + part + "00_2x.png", header));
+    std::printf("PASS two-line tooltip cpu=%u rsx_estimate=%u\n", unsigned(header.cpu), unsigned(header.rsx));
     for (const char* group : {"animation_on_damage", "animation_on_blocking"}) {
         for (const auto& frame : hud["damage_indicators"][group].GetArray()) {
             CHECK(cached(std::string(frame.GetString()) + "_3x.png", indicators));
@@ -140,6 +145,52 @@ int main(int, char** argv) {
     CHECK(extraCpu - grave.cpu <= 512 * 1024 && extraRsx - grave.rsx <= 512 * 1024);
     std::printf("PASS feedback images=%u cpu=%u rsx_estimate=%u, four gameover cache hits\n",
         unsigned(feedbackCount), unsigned(extraCpu), unsigned(extraRsx));
+    barony::ui::endFrame();
+    struct Skill { std::string skillIconPath; };
+    std::vector<Skill> entries;
+    for (const auto& skill : skills["skills"].GetArray())
+        entries.push_back({skill["icon_base_path"].GetString()});
+    struct Bindings {
+        std::string getGlyphPathForBinding(const std::string& name, bool pressed) const {
+            if (name == "Interact Tooltip Next")
+                return pressed ? "images/ui/Glyphs/G_Direct_00.png" : "images/ui/Glyphs/G_Direct_Down_Press00.png";
+            if (name == "Hotbar Up / Select" && pressed) return "images/ui/Glyphs/G_PS_Tri_Press00.png";
+            return {};
+        }
+    };
+    const auto combatStart = stats;
+    barony::ui::warmCombatFeedback(entries, Bindings{});
+    warmed = stats;
+    CHECK(warmed.residents == combatStart.residents + std::size(barony::ui::spellFeedback) + entries.size() + 3);
+    barony::ui::endFrame();
+    Footprint combat;
+    for (const auto& entry : entries) CHECK(cached(entry.skillIconPath, combat));
+    for (const auto* glyph : {"G_Direct_Down_Press00", "G_Direct_00", "G_PS_Tri_Press00"})
+        CHECK(cached(std::string("images/ui/Glyphs/") + glyph + ".png", combat));
+    const std::string mp = "*#images/ui/HUD/hpmpbars/HUD_Bars_MP";
+    for (const auto* part : {"Mid_0", "Bot_0", "End_F0"})
+        for (int frame = 1; frame <= 3; ++frame)
+            CHECK(cached(mp + part + std::to_string(frame) + ".png", combat));
+    for (const auto* end : {"00", "00b", "00c", "00d", "04"})
+        CHECK(cached(mp + "End_F" + end + ".png", combat));
+    for (char c = 'a'; c <= 'd'; ++c)
+        CHECK(cached(std::string("*#images/ui/HUD/xpbar/HUD_Exp_SandCap_00") + c + ".png", combat));
+    for (const auto* path : {"#*images/ui/HUD/HUD_NewSpell_Border_00.png",
+            "*images/ui/HUD/HUD_NewSpell_BG_00.png", "#*images/ui/HUD/HUD_NewSpell_BG_Cap_00.png",
+            "*#images/ui/Shop/Button_X_00.png"}) CHECK(cached(path, combat));
+    for (int frame = 0; frame < 5; ++frame)
+        CHECK(cached("*#images/ui/HUD/HUD_NewSpell_Gleam_0" + std::to_string(frame) + ".png", combat));
+    for (const auto* corner : {"TL", "TR", "BL", "BR"})
+        CHECK(cached(std::string("*#images/ui/Inventory/Selector_") + corner + ".png", combat));
+    for (const auto* corner : {"TL", "T", "TR"})
+        CHECK(cached(std::string("*#images/ui/Inventory/tooltips/Hover_") + corner + "00_TitleOnly.png", combat));
+    for (int frame = 0; frame < 3; ++frame)
+        CHECK(cached("images/ui/Inventory/tooltips/ExclamationAnim0" + std::to_string(frame) + ".png", combat));
+    CHECK(cached(items["items"]["spell_item"]["icon_label_path"].GetString(), combat));
+    CHECK(combat.cpu == warmed.cpu - combatStart.cpu && combat.rsx == warmed.rsx - combatStart.rsx);
+    CHECK(combat.cpu <= 256 * 1024 && combat.rsx <= 256 * 1024);
+    std::printf("PASS combat images=%u skills=%u cpu=%u rsx_estimate=%u, no reloads during first use\n",
+        warmed.residents - combatStart.residents, unsigned(entries.size()), unsigned(combat.cpu), unsigned(combat.rsx));
     barony::ui::endFrame();
     // Keep one borrowed image pinned while clearing cold icons under pressure.
     const auto first = unique.begin();

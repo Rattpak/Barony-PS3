@@ -1,5 +1,5 @@
 #include "voice.hpp"
-#include "clip.hpp"
+#include "effects.hpp"
 #include "music.hpp"
 #include "output.hpp"
 #include <sys/thread.h>
@@ -12,7 +12,6 @@
 
 namespace barony::audio {
 namespace {
-constexpr unsigned effects=12;
 constexpr unsigned maxSounds=1024;
 char paths[maxSounds][128];
 char directory[512];
@@ -21,13 +20,27 @@ Gains gains;
 std::atomic<unsigned> running{0};
 std::atomic<const char*> desired{nullptr};
 std::atomic<const char*> themeDirectory{nullptr};
-sys_ppu_thread_t thread;
+sys_ppu_thread_t thread, preloadThread;
+bool preloadStarted;
 unsigned errors, decoded, changes;
+EffectBank bank;
+#ifdef BARONY_PS3_DEBUG_PROFILE
+std::atomic<unsigned> accepted{0}, dropped{0}, ambientFull{0};
+std::atomic<unsigned> nearMisses{0}, farMisses{0}, localMisses{0};
+unsigned warmHits;
+#endif
 struct Stream {
     Voice v;
     Decoder decoder;
+    const WarmEffect* warm=nullptr;
     unsigned cachedFrames=0;
     Clip clip;
+    void reset() {
+        v.phase.store(Idle);
+        warm=nullptr;
+        cachedFrames=0;
+        clip={};
+    }
     void finish() {
         decoder.close();
         v.phase.store(Finishing);
@@ -53,12 +66,16 @@ struct Stream {
             }
             cachedFrames=0;
             clip=next;
-            const char* prefix=clip.open(directory,decoder);
-            if (!prefix) {
+            warm=music ? nullptr : bank.find(clip);
+            const char* prefix=warm ? nullptr : clip.open(directory,decoder);
+            if (!warm && !prefix) {
                 ++errors;
                 v.phase.store(Idle);
                 return false;
             }
+#ifdef BARONY_PS3_DEBUG_PROFILE
+            if (warm) ++warmHits;
+#endif
             if (music) {
                 ++changes;
 #ifdef BARONY_PS3_DEBUG_PROFILE
@@ -74,7 +91,8 @@ struct Stream {
         const auto* track=clip.name;
         const bool repeat=music && std::strcmp(track,"sound/Death.ogg")!=0 &&
             std::strcmp(track,"sound/ui/StoryMusicV3.ogg")!=0 && std::strcmp(track,"music/endgame.ogg")!=0;
-        const unsigned n=decoder.read(v.pcm+(w&(Voice::capacity-1))*2,2048,repeat);
+        auto* dst=v.pcm+(w&(Voice::capacity-1))*2;
+        const unsigned n=warm ? warm->read(dst,w,2048) : decoder.read(dst,2048,repeat);
         w+=n;
         v.written.store(w);
         decoded+=n;
@@ -86,7 +104,17 @@ struct Stream {
         return true;
     }
 };
-Stream song, fx[effects];
+Stream song, fx[EffectSlots::count];
+
+// A slow disk read during warmup must not delay music or active effects.
+// No consumer waits for this optional worker. Entries live until shutdown.
+void preload(void*) {
+    while (running.load() && !bank.done()) {
+        bank.prepare(directory,paths,count,themeDirectory.load());
+        sysUsleep(1000);
+    }
+    sysThreadExit(0);
+}
 
 void worker(void*) {
     while (running.load()) {
@@ -145,6 +173,8 @@ bool start(const char* root) {
         stopOutput();
         return false;
     }
+    char warmName[]="Barony SFX";
+    preloadStarted=!sysThreadCreate(&preloadThread,preload,nullptr,1500,512*1024,THREAD_JOINABLE,warmName);
     return true;
 }
 void volume(float master,float music,float gameplay,float ambient,float environment,float notification) {
@@ -159,13 +189,23 @@ void effect(unsigned id,unsigned level,Bus bus,float left,float right,bool spati
     const auto* music=desired.load();
     if (id==209 && music && !std::strcmp(music,"sound/Death.ogg")) return;
     const float amount=level/255.f;
-    for(unsigned i=0;i<effects;++i) {
-        auto& v=fx[(id+i)%effects].v;
-        if(v.claim()) {
-            v.request(id,bus,amount*left,amount*right,spatial);
-            return;
-        }
+    [[maybe_unused]] const bool played=EffectSlots::assign(id,level,bus,spatial,left,right,[&](unsigned slot) {
+        auto& v=fx[slot].v;
+        if (!v.claim()) return false;
+        v.request(id,bus,amount*left,amount*right,spatial);
+        return true;
+    });
+#ifdef BARONY_PS3_DEBUG_PROFILE
+    if (bus==Ambient || bus==Environment) {
+        if (!played) ++ambientFull;
+    } else if (played) ++accepted;
+    else {
+        ++dropped;
+        if (!spatial) ++localMisses;
+        else if (left*left+right*right >= .5f) ++nearMisses;
+        else ++farMisses;
     }
+#endif
 }
 void update(bool paused) {
     if(!running.load()) return;
@@ -183,11 +223,22 @@ void stop() {
     uint64_t result=0;
     sysThreadJoin(thread,&result);
     stopOutput();
+    if (preloadStarted) sysThreadJoin(preloadThread,&result);
 #ifdef BARONY_PS3_DEBUG_PROFILE
     char line[160];
+    std::snprintf(line,sizeof line,"BNY_EFFECT_MISSES local=%u nearby=%u distant=%u\n",
+        localMisses.load(),nearMisses.load(),farMisses.load());
+    barony::platform::log(line);
+    std::snprintf(line,sizeof line,"BNY_EFFECTS accepted=%u dropped=%u ambience_full=%u ready=%u hits=%u\n",
+        accepted.load(),dropped.load(),ambientFull.load(),bank.ready.load(),warmHits);
+    barony::platform::log(line);
     std::snprintf(line,sizeof line,"BNY_AUDIO names=%u tracks=%u decoded=%u errors=%u blocks=%u late=%u\n",
         count,changes,decoded,errors,outputBlocks(),underruns());
     barony::platform::log(line);
 #endif
+    song.reset();
+    for (auto& s:fx) s.reset();
+    desired.store(nullptr);
+    bank.clear();
 }
 }

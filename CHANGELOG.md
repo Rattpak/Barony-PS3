@@ -1,5 +1,18 @@
 # PS3 changelog
 
+## 1.07
+
+- Increased the RSX command buffer and skipped hidden faces on large voxel models.
+- Reused lighting calculations and font outlines. Preloaded more HUD icons and tooltips.
+
+## 1.06
+
+- Fixed the first Cross press getting lost on the title screen.
+- Preloaded common sound effects and reserved channels for nearby sounds.
+- Removed the profile popup on death. You can choose a grave option while the save updates.
+- Added a loading screen between levels and a small spinner for profile reads and writes.
+- Fixed a rounding error that could stop Slow and other projectiles as soon as they spawned.
+
 ## 1.05
 
 - The death animation starts immediately while the PS3 deletes the character save. If you choose Restart early, the grave stays on screen until the game confirms the save is gone.

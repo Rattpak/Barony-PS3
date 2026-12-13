@@ -6,6 +6,7 @@
 #endif
 #include "Frame.hpp"
 #include "Image.hpp"
+#include "LoadingScreen.hpp"
 #include "Field.hpp"
 #include "Button.hpp"
 #include "Slider.hpp"
@@ -26259,6 +26260,7 @@ failed:
 #endif
 			}
 			else if (main_menu_fade_destination == FadeDestination::GameStart) {
+				presentLevelTransition(0);
 				if ( gameModeManager.currentMode == GameModeManager_t::GAME_MODE_TUTORIAL
 					|| gameModeManager.currentMode == GameModeManager_t::GAME_MODE_TUTORIAL_INIT )
 				{
@@ -27722,22 +27724,12 @@ failed:
 	}
 
 #ifdef BARONY_PS3
-    // A fast restart may be selected while the mirrored deletion is still
-    // in flight. Keep drawing the grave and retry the selected action from
-    // its own widget. Closing the window cancels the pending action.
-    static bool graveReady(Button& button) {
-        if (!gameModeManager.allowsSaves()) return true;
-        if (barony::storage::deathPending()) {
-            button.setTickCallback([](Widget& widget) {
-                if (barony::storage::deathPending()) return;
-                widget.setTickCallback(nullptr);
-                if (!fadeout && !gamePaused && !widget.isToBeDeleted()) widget.activate();
-            });
-            return false;
-        }
-        // A successfully verified death is a no-op here. Retry failures
-        // before a fade can change the active slot or close the window.
-        return deleteSaveGame(multiplayer) == 0;
+    // Never stall the grave or enqueue a second button click. A retry
+    // goes through the same asynchronous path as the fatal hit. The
+    // journal orders the next character write after the old slot retires.
+    static void leaveGrave() {
+        if (gameModeManager.allowsSaves() && !barony::storage::deathPending())
+            deleteSaveOnDeath(multiplayer);
     }
 #endif
 
@@ -28025,7 +28017,7 @@ failed:
                     //frame->removeSelf();
 
 #ifdef BARONY_PS3
-					if (!graveReady(button)) return;
+					leaveGrave();
 #else
 					if ( gameModeManager.allowsSaves() )
 					{
@@ -28066,8 +28058,8 @@ failed:
 					}
 #ifdef BARONY_PS3
 				if (gameModeManager.currentMode != GameModeManager_t::GAME_MODE_TUTORIAL
-					&& gameModeManager.currentMode != GameModeManager_t::GAME_MODE_TUTORIAL_INIT
-					&& !graveReady(button)) return;
+					&& gameModeManager.currentMode != GameModeManager_t::GAME_MODE_TUTORIAL_INIT)
+					leaveGrave();
 #endif
 				soundActivate();
 				//auto window = static_cast<Frame*>(button.getParent());

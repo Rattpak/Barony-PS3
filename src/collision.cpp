@@ -1735,7 +1735,9 @@ int barony_clear(real_t tx, real_t ty, Entity* my)
 
 -------------------------------------------------------------------------------*/
 
-real_t clipMove(real_t* x, real_t* y, real_t vx, real_t vy, Entity* my)
+enum class ClipMoveResult { Full, XOnly, YOnly, Blocked };
+
+static ClipMoveResult moveWithCollision(real_t* x, real_t* y, real_t vx, real_t vy, Entity* my)
 {
 	real_t tx, ty;
 	hit.entity = NULL;
@@ -1749,7 +1751,7 @@ real_t clipMove(real_t* x, real_t* y, real_t vx, real_t vy, Entity* my)
 		*x = tx;
 		*y = ty;
 		hit.side = 0;
-		return sqrt(vx * vx + vy * vy);
+		return ClipMoveResult::Full;
 	}
 
 	hit_t prevHit = hit;
@@ -1761,7 +1763,7 @@ real_t clipMove(real_t* x, real_t* y, real_t vx, real_t vy, Entity* my)
 		*x = tx;
 		*y = ty;
 		hit.side = VERTICAL;
-		return fabs(vx);
+		return ClipMoveResult::XOnly;
 	}
 
 	prevHit = hit;
@@ -1773,7 +1775,7 @@ real_t clipMove(real_t* x, real_t* y, real_t vx, real_t vy, Entity* my)
 		*x = tx;
 		*y = ty;
 		hit.side = HORIZONTAL;
-		return fabs(vy);
+		return ClipMoveResult::YOnly;
 	}
 
 	if ( my && my->behavior == &actPlayer && prevHit.entity && prevHit.entity->behavior == &actDoorFrame && !hit.entity )
@@ -1783,7 +1785,27 @@ real_t clipMove(real_t* x, real_t* y, real_t vx, real_t vy, Entity* my)
 	}
 
 	hit.side = 0;
-	return 0;
+	return ClipMoveResult::Blocked;
+}
+
+real_t clipMove(real_t* x, real_t* y, real_t vx, real_t vy, Entity* my)
+{
+	switch ( moveWithCollision(x, y, vx, vy, my) )
+	{
+		case ClipMoveResult::Full: return sqrt(vx * vx + vy * vy);
+		case ClipMoveResult::XOnly: return fabs(vx);
+		case ClipMoveResult::YOnly: return fabs(vy);
+		default: return 0;
+	}
+}
+
+bool clipProjectile(Entity* projectile, real_t vx, real_t vy)
+{
+	// On the PPU, two evaluations of sqrt(vx*vx + vy*vy) can round
+	// differently when the compiler fuses opposite products into the sum.
+	// Use the actual collision decision so a clear step never consumes a spell.
+	const auto result = moveWithCollision(&projectile->x, &projectile->y, vx, vy, projectile);
+	return result != ClipMoveResult::Full && (vx != 0 || vy != 0);
 }
 
 /*-------------------------------------------------------------------------------

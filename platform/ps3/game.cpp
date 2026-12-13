@@ -66,6 +66,9 @@ unsigned frames=0;
 const char* captureStage=nullptr;
 #if defined(BARONY_RUN) && defined(BARONY_PS3_DEBUG_PROFILE)
 bool deferredLan=false;
+#ifdef BARONY_NATIVE_GAME
+bool deferredToast=false;
+#endif
 #endif
 void systemEvent(u64 status,u64,void*){if(status==SYSUTIL_EXIT_GAME) quit=true;}
 void tty(const char* str) {
@@ -384,6 +387,8 @@ static bool roundtrip(){
     return true;
 #endif
 }
+static bool deathCamera = false;
+void setDeathCamera(bool active) { deathCamera = active; }
 #if defined(NDEBUG) || defined(BARONY_PS3_STORAGE_PROBE) || defined(BARONY_NATIVE_GAME)
 #ifdef BARONY_PS3_STORAGE_PROBE
 static unsigned readFrames=0,writeFrames=0;
@@ -398,18 +403,37 @@ static void profileWait(bool writing) {
         tty(line);
     }
 #endif
-    const int scale=gpu::width()>=1280?3:2;
-    const int unit=6*scale, x=gpu::width()/2, y=gpu::height()/2;
-    const char* label=writing?"SAVING PROFILE":"READING PROFILE";
-    bool ok=gpu::clear({},0xff101824,true,true)
-        && gpu::overlay(x-int(std::strlen(label))*unit/2,y-12*scale,scale,label,0xfff3e6d1);
-    const unsigned beat=unsigned(sysGetSystemTime()/125000)%8;
+    // Keep the cause of death and grave visible, even if another service
+    // checks the slot. Still record unexpected waits in diagnostics above.
+    if (deathCamera) return;
+    // Nothing here may re-enter the game's asset or profile readers. Both
+    // labels use the same opaque footprint so old spinner pixels are erased.
+    const int scale=gpu::height()>=960?4:gpu::height()>=720?3:2;
+    const int x=gpu::width()-86*scale, y=gpu::height()-36*scale;
     gpu::State cell{};
     cell.scissorEnabled=true;
+    const auto box = [&](int left, int top, int w, int h, u32 color) {
+        cell.scissor={x+left*scale,y+top*scale,w*scale,h*scale};
+        return gpu::clear(cell,color,true,false);
+    };
+    bool ok=gpu::repeatFrame()
+        && box(0,0,70,22,0xff160f18)
+        && box(1,1,68,20,0xffb08a59)
+        && box(2,2,66,18,0xff3e2935)
+        && box(2,3,66,17,0xff231923)
+        && gpu::overlay(x+(writing?24:21)*scale,y+7*scale,scale,
+                        writing?"Saving":"Loading",0xffffe6ae);
+    static constexpr int ring[8][2]={{0,-5},{4,-4},{5,0},{4,4},{0,5},{-4,4},{-5,0},{-4,-4}};
+    static constexpr u32 gold[8]={0xffffebae,0xfff9c36c,0xffd89b51,0xffaf7340,
+                                   0xff875136,0xff693e33,0xff553232,0xff4b2c2f};
+    const unsigned beat=unsigned(sysGetSystemTime()/125000)%8;
     for(int i=0;ok && i<8;++i) {
-        cell.scissor={x+(i-4)*unit+scale,y+4*scale,4*scale,scale*2};
-        ok=gpu::clear(cell,(unsigned(i)==beat)?0xfff7c261:0xff514b48,true,false);
+        ok=box(10+ring[i][0],10+ring[i][1],2,2,gold[(beat+8-i)%8]);
     }
+#ifdef BARONY_NATIVE_GAME
+    if (ok && !deferredToast && initialized && !intro && !std::strcmp(testName(),"nativedeath"))
+        deferredToast=gpu::captureDeferred();
+#endif
     if(!ok || !gpu::present()) milestone("profileFrame",false);
 #ifdef BARONY_PS3_STORAGE_PROBE
     else if(writing) ++writeFrames;
@@ -517,6 +541,10 @@ int run(int argc,char** argv) {
     metrics::finish();
 #if defined(BARONY_RUN) && defined(BARONY_PS3_DEBUG_PROFILE)
     if(deferredLan) milestone("capture",gpu::saveDeferred("/app_home/lan_floor.ppm"),"lan_floor");
+#ifdef BARONY_NATIVE_GAME
+    if(deferredToast) tty(gpu::saveDeferred("/app_home/profile-toast.ppm") ?
+                          "BNY_TOAST captured\n" : "BNY_TOAST capture failed\n");
+#endif
 #endif
     if(video) {
 #ifndef BARONY_VALIDATOR

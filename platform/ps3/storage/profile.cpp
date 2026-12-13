@@ -351,6 +351,7 @@ Result commitWrite(detail::Journal& journal, detail::Key key, const Bytes& bytes
 // Only the slot number crosses threads. All later mutations use the
 // same serial journal gate. The death camera never joins a live job.
 std::atomic<detail::Key> pendingDeath{detail::badKey};
+bool deferredDeath = false; // only accessed inside the journal gate
 std::atomic<bool> deathReady{false};
 Result deathResult = Result::ok;
 detail::Key verifiedDeath = detail::badKey;
@@ -412,6 +413,13 @@ Result run(Action action, bool mutation = false) noexcept {
     // The background writer owns the journal until joined. Holding the
     // gate while pumping sysutil also rejects reentrant profile callbacks.
     if (!detail::joinProfileWorker()) return Result::busy;
+    // If the native worker could not start, the dead slot is already
+    // invisible to gameplay. Retire it at the next ordered operation
+    // (score save, restart, menu or shutdown), never on the fatal tick.
+    if (deferredDeath) {
+        deferredDeath = false;
+        publishDeath();
+    }
     // A simultaneous profile caller may have owned the gate when the
     // title callback ended. Complete that batch before the next request.
     if (titleFallback.exchange(false, std::memory_order_acquire)) {
@@ -576,6 +584,10 @@ Result read(const char* path, Bytes& bytes, std::time_t& stamp) noexcept {
     if (key < 200 && pendingDeath.load(std::memory_order_acquire) == key) return Result::missing;
     const auto status = run([&](detail::Journal journal) {
         if (key >= detail::keyCount) return Result::invalidPath;
+        // A confirmed death remains absent until a new character write
+        // or a changed directory invalidates it. Direct readers bypass
+        // mayContainSave(), so avoid a second native read here too.
+        if (key < 200 && key == verifiedDeath && deleted[key]) return Result::missing;
         if (capturingTitle && key == tutorialInput.key && detail::foregroundThread()) {
             bytes = tutorialInput.data;
             stamp = tutorialInput.stamp;
@@ -632,13 +644,10 @@ Result eraseOnDeath(const char* path) noexcept {
     return run([&](detail::Journal journal) {
         invalidateContinue();
         if (verifiedDeath == key && deleted[key]) return Result::ok;
-        if (detail::foregroundThread()) {
-            pendingDeath.store(key, std::memory_order_release);
-            if (detail::startProfileWorker(publishDeath)) return Result::ok;
-            pendingDeath.store(detail::badKey, std::memory_order_release);
-        }
-        // Thread allocation failure must never silently retain a live save.
-        return commitErase(journal, key, true);
+        if constexpr (!detail::nativeWorker) return commitErase(journal, key, true);
+        pendingDeath.store(key, std::memory_order_release);
+        deferredDeath = !detail::foregroundThread() || !detail::startProfileWorker(publishDeath);
+        return Result::ok;
     }, true);
 }
 

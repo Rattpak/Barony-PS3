@@ -21,6 +21,9 @@ public:
 
 	const char*		getName() const { return name.c_str(); }
 	TTF_Font*		getTTF() { return font; }
+#ifdef BARONY_PS3
+	TTF_Font* getOutlineTTF() const { return outlineFont; }
+#endif
 	int				getOutline() { return outlineSize; }
 
 	//! get the size of the given text string in pixels
@@ -46,6 +49,9 @@ public:
 private:
 	std::string name;
 	TTF_Font* font = nullptr;
+#ifdef BARONY_PS3
+	TTF_Font* outlineFont = nullptr;
+#endif
 	int pointSize = 16;
 	int outlineSize = 0;
 };

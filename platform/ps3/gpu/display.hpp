@@ -32,9 +32,9 @@ struct Display {
         return code;
     }
 
-    int initDevice(void *io)
+    int initDevice(void *io, unsigned bytes=kMiB)
     {
-        const int rc = rsxInit(&context, kCommands, kMiB, io);
+        const int rc = rsxInit(&context, kCommands, bytes, io);
         if (rc == 0) {
             gcmGetConfiguration(&memory);
             fence = gcmGetLabelAddress(kFence);

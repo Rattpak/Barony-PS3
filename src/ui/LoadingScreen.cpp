@@ -3,6 +3,10 @@
 #include "Image.hpp"
 #include "Field.hpp"
 #include "Button.hpp"
+#ifdef BARONY_PS3
+#include "Text.hpp"
+#include "platform/ps3/game.hpp"
+#endif
 
 #include "../main.hpp"
 #include "../game.hpp"
@@ -13,6 +17,7 @@
 #include "../engine/tasks.hpp"
 #include <thread>
 #include <cassert>
+#include <iterator>
 
 static barony_tasks::Mutex loading_mutex;
 static framebuffer loading_fb;
@@ -129,24 +134,111 @@ static void baseCreateLoadingScreen(real_t progress, const char* background_imag
 	//label->setText(Language::get(709));
 }
 
+static constexpr const char* backdrops[] = {
+	"#images/ui/LoadingScreen/backdrop0.png",
+	"#images/ui/LoadingScreen/backdrop1.png",
+	"#images/ui/LoadingScreen/backdrop2.png",
+	"#images/ui/LoadingScreen/backdrop4.png"
+};
+
 void createLoadingScreen(real_t progress) {
-    const char* image;
-    switch (local_rng.uniform(0, 3)) {
-    default:
-    case 0: image = "#images/ui/LoadingScreen/backdrop0.png"; break;
-    case 1: image = "#images/ui/LoadingScreen/backdrop1.png"; break;
-    case 2: image = "#images/ui/LoadingScreen/backdrop2.png"; break;
-    case 3: image = "#images/ui/LoadingScreen/backdrop4.png"; break;
-    //case 4: image = "#images/ui/LoadingScreen/backdrop3.png"; break;
-    }
-    baseCreateLoadingScreen(progress, image);
+	baseCreateLoadingScreen(progress, backdrops[local_rng.uniform(0, int(std::size(backdrops)) - 1)]);
 }
 
+#ifdef BARONY_PS3
+namespace {
+// Only the percentage crosses threads. The map worker never waits for a
+// texture upload or a display flip, nor does it touch any live GUI widgets.
+std::atomic<int> levelProgress{-1};
+unsigned backdrop = 0;
+bool transitionActive = false;
+
+void drawTransition(int percent, Uint8 alpha) {
+	// Use the stock loading art in its original 720p coordinate system. The
+	// native Image shader repeats the two fill textures across the bar.
+	const SDL_Rect viewport{0, 0, 1280, 720};
+	const Uint32 tint = makeColor(255, 255, 255, alpha);
+	auto draw = [&](const char* name, SDL_Rect rect, const SDL_Rect* src = nullptr) {
+		if (auto image = Image::get(name)) image->drawColor(src, rect, viewport, tint);
+	};
+	draw(backdrops[backdrop], viewport);
+	// Leave the lower-right corner clear for the profile activity toast.
+	constexpr int x = 56, y = 400;
+	draw("images/ui/LoadingScreen/LoadingBar/UI_Loading_Bar_BodyUnder_00.png", {x, y, 1132, 190});
+	const int fill = std::clamp(percent, 0, 100) * 1062 / 100;
+	// Keep the last pair of liquid textures during the fade into gameplay.
+	// No additional reads of animation frames during the first HUD frames.
+	static unsigned frame = 0;
+	if (percent < 100) frame = SDL_GetTicks() / 80;
+	auto liquid = [&](const char* layer, unsigned frames, int top, int height) {
+		char path[80];
+		std::snprintf(path, sizeof(path), "images/ui/LoadingScreen/LoadingBar/%s/%03u.png",
+			layer, frame % frames);
+		const SDL_Rect src{0, 0, fill, height};
+		draw(path, {x + 52, y + top, fill, height}, &src);
+	};
+	liquid("Gas", 6, 114, 36);
+	liquid("Bubbles", 12, 102, 60);
+	draw("images/ui/LoadingScreen/LoadingBar/UI_Loading_Bar_FlourishOver_00.png", {x + 28, y + 90, 1140, 138});
+	draw("images/ui/LoadingScreen/LoadingBar/UI_Loading_GungnirMiddle_00.png", {x + fill - 16, y + 98, 112, 66});
+	if (auto label = Text::get(Language::get(709), "fonts/pixel_maz.ttf#32#2",
+			makeColorRGB(255, 228, 158), makeColorRGB(0, 0, 0))) {
+		const int w = label->getWidth(), h = label->getHeight();
+		label->drawColor({}, {(viewport.w - w) / 2, y + 46 - h / 2, w, h}, viewport, tint);
+	}
+}
+}
+
+void presentLevelTransition(int percent) {
+	barony::platform::setDeathCamera(false);
+	if (!initialized || !mainloop) return;
+	// Do not change the game's random stream to choose a loading screen.
+	if (!percent && !transitionActive) {
+		backdrop = (backdrop + 1) % std::size(backdrops);
+	}
+	transitionActive = true;
+	const bool wasLoading = loading;
+	if (!wasLoading) loading = true;
+	drawClearBuffers();
+	drawTransition(std::max(5, percent), 255);
+	GO_SwapBuffers(screen);
+	if (!wasLoading) loading = false;
+}
+
+bool drawLevelTransitionFade() {
+	// The first HUD frame can be expensive. Fade from the artwork instead
+	// of presenting the fully black frame left behind by the menu fade.
+	if (fadeout || fadealpha <= 0) transitionActive = false;
+	if (!transitionActive) return false;
+	drawTransition(100, fadealpha);
+	return true;
+}
+#endif
+
 void createLevelLoadScreen(real_t progress) {
+#ifdef BARONY_PS3
+	// Retain the desktop level UI reset, but skip the faded camera capture
+	// and the 30 full-size boulder textures. Flip before starting the worker
+	// so the art also covers the synchronous fallback in barony_tasks.
+	Frame::guiDestroy();
+	Frame::guiInit();
+	levelProgress = int(progress);
+	presentLevelTransition(0);
+#else
     baseCreateLoadingScreen(progress, nullptr); // create loading screen with no background
+#endif
 }
 
 void doLoadingScreen() {
+#ifdef BARONY_PS3
+	const int progress = levelProgress.load();
+	if (progress >= 0) {
+		const auto before = loadingticks;
+		(void)handleEvents();
+		if (before != loadingticks) presentLevelTransition(progress);
+		return;
+	}
+#endif
 	barony_tasks::Guard lock(loading_mutex);
 	auto loading_frame = gui->findFrame("loading_frame"); assert(loading_frame);
 	if (!loading_frame)
@@ -230,6 +322,14 @@ void doLoadingScreen() {
 }
 
 void updateLoadingScreen(real_t progress) {
+#ifdef BARONY_PS3
+	const int previous = levelProgress.load();
+	if (previous >= 0) {
+		// Reserve the end of the bar for chunk creation and the autosave.
+		levelProgress = std::max(previous, int(progress * 0.8));
+		return;
+	}
+#endif
 	barony_tasks::Guard lock(loading_mutex);
 	auto loading_frame = gui->findFrame("loading_frame");
 	if (!loading_frame)
@@ -283,6 +383,12 @@ void updateLoadingScreen(real_t progress) {
 }
 
 void destroyLoadingScreen() {
+#ifdef BARONY_PS3
+	if (levelProgress.exchange(-1) >= 0) {
+		presentLevelTransition(80);
+		return;
+	}
+#endif
 	barony_tasks::Guard lock(loading_mutex);
 	gui->remove("loading_frame");
 	loading_fb.destroy();

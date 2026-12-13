@@ -47,6 +47,19 @@ class Cadence(unittest.TestCase):
         self.assertEqual([s["leg"] for s in stats["sections"]], [1, 2])
         self.assertEqual(stats["phases"]["travel"]["completed"], 120)
 
+    def test_native_encounter(self):
+        samples = frames(240)
+        events = [dict(tick=t, stage=name) for t, name in
+                  [(2, "walk_start"), (81, "walk_ladder"),
+                   (103, "survival_ready"), (220, "survival_death")]]
+        labels = list(cadence.phases(samples, events, "nativedeath"))
+        self.assertEqual(labels[102], ("active", 0))
+        self.assertEqual(labels[103], ("encounter", 0))
+        self.assertEqual(labels[219], ("encounter", 0))
+        self.assertEqual(labels[220], ("active", 0))
+        report = cadence.analyze([marker(i, 17000*i) for i in range(60,241,60)], samples, labels)
+        self.assertEqual(report["phases"]["encounter"]["completed"], 60)
+
     def test_identity_and_drain(self):
         line = ("BNY_FLIP f=60 t=60 sent=61 done=60 stamp=1000000 blank=60 "
                 "cadence=59,0,0,0 age=1000 wait=800 wraps=1 fifo=100")

@@ -161,14 +161,18 @@ void Text::render() {
 
 	int outlineSize = font->getOutline();
 	if ( outlineSize > 0 ) {
-		TTF_SetFontOutline(ttf, outlineSize);
+		TTF_Font* stroke = ttf;
+#ifdef BARONY_PS3
+		if (font->getOutlineTTF()) stroke = font->getOutlineTTF();
+#endif
+		if (stroke == ttf) TTF_SetFontOutline(ttf, outlineSize);
 		SDL_ClearError();
-		surf = TTF_RenderUTF8_Blended(ttf, strToRender.c_str(), colorOutline);
+		surf = TTF_RenderUTF8_Blended(stroke, strToRender.c_str(), colorOutline);
 		if ( !surf )
 		{
 			printlog("[TTF]: Error: surf = TTF_RenderUTF8_Blended: %s", TTF_GetError());
 		}
-		TTF_SetFontOutline(ttf, 0);
+		if (stroke == ttf) TTF_SetFontOutline(ttf, 0);
 		SDL_ClearError();
 		SDL_Surface* text = TTF_RenderUTF8_Blended(ttf, strToRender.c_str(), colorText);
 		if ( !text )
@@ -188,7 +192,9 @@ void Text::render() {
 		SDL_FreeSurface(text);
 	}
 	else {
+#ifndef BARONY_PS3
 		TTF_SetFontOutline(ttf, 0);
+#endif
 		surf = TTF_RenderUTF8_Blended(ttf, strToRender.c_str(), colorText);
 	}
 

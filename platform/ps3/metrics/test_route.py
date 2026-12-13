@@ -47,6 +47,10 @@ class Route(unittest.TestCase):
         self.assertEqual(result["capture_seconds"], 6)
         self.assertEqual(result["encounter"]["frames"], 2)
         self.assertEqual(result["encounter"]["frame_ms"]["max"], 400)
+        checked = route.combat(frames, events, self.header, (3, 0))
+        self.assertEqual(checked["cold_check_interval"], dict(frame=4, ms=400))
+        self.assertEqual(checked["encounter"]["frames"], 1)
+        self.assertEqual(route.combat(frames, events, self.header, (3, 1)), result)
         for bad in (events[:3], events[:2] * 2, events[::-1], events[:3] + [dict(events[3], tick=4)]):
             with self.assertRaises(ValueError):
                 route.combat(frames, bad, self.header)

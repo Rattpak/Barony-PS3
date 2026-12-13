@@ -56,6 +56,9 @@ Run these in Linux or the WSL distribution. The Python suite includes synthetic 
 python3 -B -m unittest discover -s tools/ps3/validation -p 'test_*.py'
 python3 -B -m unittest discover -s tools/ps3/devtool -p 'test_*.py'
 python3 -B tools/ps3/validation/test_grave_action.py
+python3 -B tools/ps3/validation/test_storage_wait.py
+python3 -B tools/ps3/validation/test_level_transition.py
+python3 -B tools/ps3/validation/test_magic_projectile.py
 python3 -B platform/ps3/metrics/test_death.py
 python3 -B platform/ps3/metrics/test_cadence.py
 ~~~

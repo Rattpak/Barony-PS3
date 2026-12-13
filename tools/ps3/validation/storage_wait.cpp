@@ -20,7 +20,7 @@ constexpr int SYSMODULE_LOADED = 0, SYSMODULE_OK = 0, SYSMODULE_ERR_DUPLICATE = 
 const auto foregroundId = std::this_thread::get_id();
 const std::hash<std::thread::id> threadId;
 bool loaded = false;
-bool quit = false, failed = false;
+bool quit = false, failed = false, deathCamera = false;
 
 struct Trial {
     const u64 duration;
@@ -30,7 +30,8 @@ struct Trial {
     std::promise<void> release, stopped;
     std::thread worker;
     unsigned callbacks = 0, services = 0, exits = 0, joins = 0, containers = 0;
-    unsigned cells = 0, highlighted = 0, failures = 0, attempts = 0;
+    unsigned copies = 0, cells = 0, highlighted = 0, failures = 0, attempts = 0;
+    int displayHeight = 0;
     bool offscreen = false, presentError = false, idError = false, containerError = false;
     std::vector<u64> presented;
     Trial(u64 ms, bool save = false) : duration(ms * 1000), writing(save) {}
@@ -114,35 +115,38 @@ struct State {
     bool scissorEnabled = false;
     Rect scissor{};
 };
-int width() { return trial->writing ? 1920 : 1280; }
-int height() { return trial->writing ? 1080 : 720; }
+int width() { return trial->displayHeight ? 640 : trial->writing ? 1920 : 1280; }
+int height() { return trial->displayHeight ? trial->displayHeight : trial->writing ? 1080 : 720; }
 bool betweenFrames() {
     assert(std::this_thread::get_id() == foregroundId);
     return !trial->offscreen;
 }
+bool repeatFrame() {
+    assert(betweenFrames() && trial->copies == trial->presented.size());
+    ++trial->copies;
+    trial->cells = trial->highlighted = 0;
+    return true;
+}
 bool clear(State state, u32 color, bool rgb, bool depth) {
-    assert(rgb && !trial->offscreen);
-    if (!state.scissorEnabled) {
-        assert(depth);
-        trial->cells = trial->highlighted = 0;
-    } else {
-        const auto& r = state.scissor;
-        assert(!depth && r.x >= 0 && r.y >= 0 && r.x + r.w <= width() && r.y + r.h <= height());
-        if (color == 0xfff7c261) {
-            assert(trial->cells == (trial->elapsed / 125000) % 8);
-            ++trial->highlighted;
-        }
-        ++trial->cells;
+    assert(rgb && !depth && !trial->offscreen && state.scissorEnabled);
+    const auto& r = state.scissor;
+    assert(r.x >= width()*2/3 && r.y >= height()*4/5);
+    assert(r.w > 0 && r.h > 0 && r.x + r.w <= width() && r.y + r.h <= height());
+    if (color == 0xffffebae) {
+        assert(trial->cells == 4 + (trial->elapsed / 125000) % 8);
+        ++trial->highlighted;
     }
+    ++trial->cells;
     return true;
 }
 bool overlay(int x, int y, int scale, const char* label, u32) {
-    assert(!std::strcmp(label, trial->writing ? "SAVING PROFILE" : "READING PROFILE"));
-    assert(x > 0 && y > 0 && scale > 0);
+    assert(!std::strcmp(label, trial->writing ? "Saving" : "Loading"));
+    assert(x > width()*2/3 && y > height()*4/5 && scale > 0);
+    assert(x + int(std::strlen(label))*6*scale < width() && y + 7*scale < height());
     return true;
 }
 bool present() {
-    assert(trial->cells == 8 && trial->highlighted == 1);
+    assert(trial->cells == 12 && trial->highlighted == 1 && trial->copies == trial->presented.size()+1);
     trial->presented.push_back(trial->elapsed);
     return !trial->presentError;
 }
@@ -194,6 +198,16 @@ int main() {
     assert(quick.callbacks == 249 && quick.presented.empty());
     assert(read.callbacks == 660 && read.presented == std::vector<u64>({250000,375000,500000,625000}));
     assert(save.callbacks == 376 && save.presented == std::vector<u64>({250000,375000}));
+    Trial small(1250);
+    small.displayHeight = 480;
+    execute(small);
+    assert(small.copies == 8);
+    Trial graveRead(700), graveWrite(500,true);
+    deathCamera = true;
+    execute(graveRead);
+    execute(graveWrite);
+    deathCamera = false;
+    assert(!graveRead.copies && !graveWrite.copies && graveRead.callbacks == 700 && graveWrite.callbacks == 500);
     Trial offscreen(600), badId(600), allocation(100), exit(600), broken(600), throwing(600);
     offscreen.offscreen = badId.idError = allocation.containerError = broken.presentError = true;
     execute(offscreen);

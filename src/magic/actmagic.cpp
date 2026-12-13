@@ -388,8 +388,7 @@ void actMagiclightMoving(Entity* my)
 		my->roll += 0.3;
 	}
 
-	real_t dist = clipMove(&my->x, &my->y, my->vel_x, my->vel_y, my);
-	if ( dist != sqrt(my->vel_x * my->vel_x + my->vel_y * my->vel_y) )
+	if ( clipProjectile(my, my->vel_x, my->vel_y) )
 	{
 		my->removeLightField();
 		list_RemoveNode(my->mynode);
@@ -1993,7 +1992,6 @@ void actMagicMissile(Entity* my)   //TODO: Verify this function.
 			//element = (spellElement_t *) spell->elements->first->element;
 			element = (spellElement_t*)node->element;
 			Sint32 entityHealth = 0;
-			double dist = 0.f;
 			bool hitFromAbove = false;
 			bool hitFromSide = false;
 			ParticleEmitterHit_t* particleEmitterHitProps = nullptr;
@@ -2015,12 +2013,12 @@ void actMagicMissile(Entity* my)   //TODO: Verify this function.
 				my->vel_z += my->actmagicSprayGravity;
 				my->z += my->vel_z;
 				my->roll += 0.1;
-				dist = clipMove(&my->x, &my->y, my->vel_x, my->vel_y, my); //normal flat projectiles
+				const bool clipped = clipProjectile(my, my->vel_x, my->vel_y);
 
 				if ( my->z < 8.0 )
 				{
 					// if we didn't hit the floor, process normal horizontal movement collision if we aren't too high
-					if ( dist != sqrt(my->vel_x * my->vel_x + my->vel_y * my->vel_y) )
+					if ( clipped )
 					{
 						hitFromAbove = true;
 
@@ -2156,43 +2154,17 @@ void actMagicMissile(Entity* my)   //TODO: Verify this function.
 						}
 					}
 
-					if ( !halfSpeedCheck )
+					const real_t vel_x = halfSpeedCheck ? my->vel_x / 2.0 : my->vel_x;
+					const real_t vel_y = halfSpeedCheck ? my->vel_y / 2.0 : my->vel_y;
+					// A high projectile ignores side hits. Keep the first movement
+					// step even when the falling collision has already hit the floor.
+					if ( clipProjectile(my, vel_x, vel_y) && my->z > -5 )
 					{
-						dist = clipMove(&my->x, &my->y, my->vel_x, my->vel_y, my);
-						if ( !hitFromAbove && my->z > -5 )
-						{
-							// if we didn't hit the floor, process normal horizontal movement collision if we aren't too high
-							if ( dist != sqrt(my->vel_x * my->vel_x + my->vel_y * my->vel_y) )
-							{
-								hitFromAbove = true;
-							}
-						}
+						hitFromAbove = true;
 					}
-					else
+					if ( halfSpeedCheck && !hitFromAbove && clipProjectile(my, vel_x, vel_y) && my->z > -5 )
 					{
-						real_t vel_x = my->vel_x / 2.0;
-						real_t vel_y = my->vel_y / 2.0;
-						real_t dist = clipMove(&my->x, &my->y, vel_x, vel_y, my);
-						if ( !hitFromAbove && my->z > -5 )
-						{
-							// if we didn't hit the floor, process normal horizontal movement collision if we aren't too high
-							if ( dist != sqrt(vel_x * vel_x + vel_y * vel_y) )
-							{
-								hitFromAbove = true;
-							}
-						}
-						if ( !hitFromAbove )
-						{
-							dist = clipMove(&my->x, &my->y, vel_x, vel_y, my);
-							if ( !hitFromAbove && my->z > -5 )
-							{
-								// if we didn't hit the floor, process normal horizontal movement collision if we aren't too high
-								if ( dist != sqrt(vel_x * vel_x + vel_y * vel_y) )
-								{
-									hitFromAbove = true;
-								}
-							}
-						}
+						hitFromAbove = true;
 					}
 
 					if ( my->sprite == 2209 )
@@ -2263,22 +2235,12 @@ void actMagicMissile(Entity* my)   //TODO: Verify this function.
 							}
 						}
 					}
-					if ( !halfSpeedCheck )
+					const real_t vel_x = halfSpeedCheck ? my->vel_x / 2.0 : my->vel_x;
+					const real_t vel_y = halfSpeedCheck ? my->vel_y / 2.0 : my->vel_y;
+					hitFromSide = clipProjectile(my, vel_x, vel_y);
+					if ( halfSpeedCheck && !hitFromSide )
 					{
-						dist = clipMove(&my->x, &my->y, my->vel_x, my->vel_y, my); //normal flat projectiles
-						hitFromSide = dist != sqrt(my->vel_x * my->vel_x + my->vel_y * my->vel_y);
-					}
-					else
-					{
-						real_t vel_x = my->vel_x / 2.0;
-						real_t vel_y = my->vel_y / 2.0;
-						dist = clipMove(&my->x, &my->y, vel_x, vel_y, my);
-						hitFromSide = dist != sqrt(vel_x * vel_x + vel_y * vel_y);
-						if ( !hitFromSide )
-						{
-							dist = clipMove(&my->x, &my->y, vel_x, vel_y, my);
-							hitFromSide = dist != sqrt(vel_x * vel_x + vel_y * vel_y);
-						}
+						hitFromSide = clipProjectile(my, vel_x, vel_y);
 					}
 				}
 			}

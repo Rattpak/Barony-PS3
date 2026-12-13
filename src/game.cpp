@@ -2774,12 +2774,14 @@ void gameLogic(void)
 					}
 
                     // save at end of level change
+					presentLevelTransition(90);
 					if ( gameModeManager.allowsSaves() )
 					{
 						saveGame();
 					}
 #ifdef BARONY_PS3
 					barony::storage::saveProgress(true);
+					presentLevelTransition(100);
 #else
 					Compendium_t::Events_t::writeItemsSaveData();
 					Compendium_t::writeUnlocksSaveData();
@@ -4180,6 +4182,13 @@ static void bindControllerToPlayer(int id, int player) {
     auto& input = Input::inputs[player];
     if (event.cbutton.button == SDL_CONTROLLER_BUTTON_A)
     {
+#ifdef BARONY_PS3
+        // The title asks for Cross before any pad is assigned. Let the
+        // selected button consume this edge once, including on a cold boot.
+        // Reconnects and lobby assignments still swallow the claim press.
+        if (intro && player == MainMenu::getMenuOwner() && MainMenu::main_menu_frame
+            && MainMenu::main_menu_frame->findFrame("start")) return;
+#endif
         input.consumeBinary("MenuConfirm");
     }
     if (event.cbutton.button == SDL_CONTROLLER_BUTTON_B)
@@ -8287,7 +8296,7 @@ int main(int argc, char** argv)
 			}
 
 			// fade in/out effect
-			if ( fadealpha > 0 )
+			if ( !drawLevelTransitionFade() && fadealpha > 0 )
 			{
 				drawRect(NULL, makeColor(0, 0, 0, 255), fadealpha);
 			}

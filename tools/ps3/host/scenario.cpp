@@ -4,6 +4,7 @@
 #include "actions.hpp"
 #include "navigation.hpp"
 #include "survival.hpp"
+#include "slow_probe.hpp"
 #include "soak.hpp"
 #include "src/main.hpp"
 #include "src/game.hpp"
@@ -665,11 +666,28 @@ void afterFrame() {
         } else if (introstage == -1) { key(SDLK_ESCAPE); }
         break;
     case Step::Title:
+#ifdef BARONY_NATIVE_GAME
+        if (survival.nativeDeath) {
+            if (!menu || !menu->findFrame("start") || fadealpha != 0) break;
+            // One unassigned DS3 press must both claim the pad and leave
+            // the title. Never invoke the widget directly in this test.
+            if (assigned()) return fail("title_pad_already_bound");
+            log("title");
+            advance(Step::Menu);
+            key(SDLK_SPACE);
+            break;
+        }
+#endif
         if (fadealpha == 0 && press("start", "button", Step::Menu)) {
             log("title");
         }
         break;
     case Step::Menu:
+#ifdef BARONY_NATIVE_GAME
+        if (survival.nativeDeath && elapsed > std::chrono::seconds(3)
+            && (!assigned() || (menu && menu->findFrame("start"))))
+            return fail("title_first_cross");
+#endif
         // A clean profile presents a first-run tutorial choice above Play.
         if (press("binary_prompt", "cancel", Step::Menu) ||
             press("mono_prompt", "okay", Step::Menu)) break;
@@ -746,6 +764,27 @@ void afterFrame() {
         break;
     case Step::Create:
         if (MainMenu::isPlayerSignedIn(0) && stats[0] && stats[0]->name[0]) {
+#ifdef BARONY_NATIVE_GAME
+            if (survival.nativeDeath) {
+                auto card = menu ? menu->findFrame("card0") : nullptr;
+                auto sub = card ? card->findFrame("subframe") : nullptr;
+                if (sub && !sub->isToBeDeleted() && sub->findButton("wizard")) {
+                    // Never press Ready or the covered class button while
+                    // the previous click is still opening the selector.
+                    static bool retried = false;
+                    if (elapsed > std::chrono::seconds(2)) {
+                        auto choice = sub->findButton("wizard");
+                        if (retried || !choice->isSelected() || choice->isDisabled())
+                            return fail("wizard_not_confirmed");
+                        retried = true;
+                        barony::platform::log("BNY_WIZARD confirm retry\n");
+                        advance(Step::Create);
+                        key(SDLK_SPACE);
+                    }
+                    break;
+                }
+            }
+#endif
             bool changeClass = survival.enabled && client_classes[0] != CLASS_WIZARD;
             changeClass |= walk.expedition.enabled && client_classes[0] != walk.expedition.role;
             if (changeClass) {
@@ -812,6 +851,15 @@ void afterFrame() {
         auto button = sub ? sub->findButton(name) : nullptr;
         if (!button || button->isDisabled()) break;
         button->select();
+#ifdef BARONY_NATIVE_GAME
+        if (survival.nativeDeath) {
+            // New class art can take longer than a DS3 tap. Keep a neutral
+            // report for several ticks after the selection actually appears.
+            static Uint32 selectedAt = 0;
+            if (!selectedAt) selectedAt = ticks;
+            if (ticks - selectedAt < TICKS_PER_SECOND / 2) break;
+        }
+#endif
         advance(Step::Create);
         key(SDLK_SPACE);
         break;
@@ -823,7 +871,12 @@ void afterFrame() {
             log(label);
         });
         if (result == Survival::Result::Failed) return fail(survival.error);
-        if (result == Survival::Result::Complete) advance(Step::Quit);
+        if (result == Survival::Result::Complete) {
+#ifdef BARONY_SLOW_PROBE
+            if (survival.nativeDeath) runSlowProbe();
+#endif
+            advance(Step::Quit);
+        }
         break;
     }
 #ifndef BARONY_PS3_DEBUG_PROFILE

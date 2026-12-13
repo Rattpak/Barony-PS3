@@ -3,10 +3,17 @@
 
 namespace barony::gpu::detail::arena {
 
-// Relative to the start of the application's existing 1 MiB IO mapping.
-// Leave a 64 KiB gap on both sides of the application command buffer.
-constexpr unsigned mapping = 0x100000, defaults = 0x40000, scratch = 0x80000;
-constexpr unsigned offset = 0x50000, bytes = 0x20000;
+// GCM's IO base stays 1 MiB aligned. The first 256 KiB belongs to the
+// default context, the last 512 KiB to captures. Keep both 64 KiB guards.
+constexpr unsigned alignment = 0x100000, mapping = 2 * alignment;
+constexpr unsigned defaults = 0x40000, scratch = mapping - 0x80000;
+constexpr unsigned offset = defaults + 0x10000;
+#if defined(BARONY_SMALL_FIFO) || defined(BARONY_GPU_CHECK)
+// The isolated GPU test intentionally forces rollovers in short sequences.
+constexpr unsigned bytes = 0x20000;
+#else
+constexpr unsigned bytes = scratch - 0x10000 - offset;
+#endif
 constexpr unsigned words = bytes / 4, capacity = words - 4;
 constexpr unsigned end = offset + 4 * capacity, frame = 24576;
 static_assert(offset >= defaults + 65536 && offset + bytes + 65536 <= scratch);
@@ -21,7 +28,7 @@ constexpr bool validMemory(uintptr_t allocation, uintptr_t base, unsigned size,
                            uintptr_t local, unsigned localBytes)
 {
     constexpr uint64_t top = uint64_t(1) << 32;
-    if (!base || base!=allocation || base%mapping || size!=mapping || base>top-size ||
+    if (!base || base!=allocation || base%alignment || size!=mapping || base>top-size ||
         !local || !localBytes || local>top-localBytes) return false;
     return uint64_t(base)+size <= local || uint64_t(local)+localBytes <= base;
 }

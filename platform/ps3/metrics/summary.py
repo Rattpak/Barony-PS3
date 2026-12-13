@@ -110,6 +110,9 @@ def ratio(total, micros):
 
 def stats(samples, header):
     ordered = sorted(s.dt for s in samples)
+    # Time outside instrumented GPU waits still includes OS scheduling,
+    # capture overhead and simulation. It cannot establish GPU throughput.
+    work = sorted(s.dt - s.wait_us for s in samples if s.wait_us <= s.dt)
     duration = sum(ordered)
     known = [s for s in samples if s.tick_delta is not None]
     ticks = sum(s.tick_delta for s in known)
@@ -127,6 +130,13 @@ def stats(samples, header):
             "p95": round(quantile(ordered, .95)/1000, 4),
             "p99": round(quantile(ordered, .99)/1000, 4),
             "max": ordered[-1]/1000,
+        },
+        "outside_gpu_wait": {
+            "valid_frames": len(work),
+            "p50_ms": round(quantile(work, .50)/1000, 4) if work else None,
+            "p95_ms": round(quantile(work, .95)/1000, 4) if work else None,
+            "within_70hz": sum(us*70 <= 1_000_000 for us in work),
+            "within_60hz": sum(us*60 <= 1_000_000 for us in work),
         },
         "over_30fps_budget": sum(us*30 > 1_000_000 for us in ordered),
         "stalls_50ms": sum(us >= 50_000 for us in ordered),

@@ -1,6 +1,9 @@
 #pragma once
 #include "picking/selection.hpp"
+#include "gpu/gpu.hpp"
 namespace barony::render {
+bool imageQuad(gpu::Rect source, gpu::Rect destination, int textureWidth, int textureHeight,
+               int viewportWidth, int viewportHeight);
 void setPickSample(picking::Sample* sample);
 bool pickingActive();
 void destroy();

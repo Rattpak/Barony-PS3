@@ -30,6 +30,7 @@ light_t* lightSphereShadow(int index, Sint32 x, Sint32 y, Sint32 radius, float r
 	light_t* light = newLight(index, x, y, radius);
 #ifdef BARONY_PS3
     barony::render::LightFalloff attenuation(radius, exp);
+    const bool centerInMap = x >= 0 && y >= 0 && x < map.width && y < map.height;
     // These offsets are integers. Avoid converting them to double for
     // the out-of-line sgn(real_t) on every step of a shadow ray.
     constexpr auto sgn = [](int d) { return (d > 0) - (d < 0); };
@@ -39,8 +40,15 @@ light_t* lightSphereShadow(int index, Sint32 x, Sint32 y, Sint32 radius, float r
     b = b * 255.f;
     a = a * 255.f;
 
+#ifdef BARONY_PS3
+    // Stamp consecutive light and map cells. Each cell accumulates this
+    // light once, so the contribution order at any one cell is unchanged.
+    for (int u = x - radius; u <= x + radius; ++u) {
+        for (int v = y - radius; v <= y + radius; ++v) {
+#else
 	for (int v = y - radius; v <= y + radius; ++v) {
 		for (int u = x - radius; u <= x + radius; ++u) {
+#endif
 			if (u >= 0 && v >= 0 && u < map.width && v < map.height) {
 				const int dx = u - x;
 				const int dy = v - y;
@@ -72,6 +80,35 @@ light_t* lightSphereShadow(int index, Sint32 x, Sint32 y, Sint32 radius, float r
 				}
                 
                 // line test
+#ifdef BARONY_PS3
+                if (centerInMap) {
+                    // Both endpoints are in bounds. Move directly through
+                    // the obstacle layer with the same tie rule as below.
+                    const int stepX = -sgn(dx) * MAPLAYERS * map.height;
+                    const int stepY = -sgn(dy) * MAPLAYERS;
+                    const bool horizontal = dxabs >= dyabs;
+                    const int major = horizontal ? dxabs : dyabs;
+                    const int minor = horizontal ? dyabs : dxabs;
+                    const int step = horizontal ? stepX : stepY;
+                    const int extra = horizontal ? stepY : stepX;
+                    int offset = OBSTACLELAYER + mapindex;
+                    int error = major / 2;
+                    for (int i = 0; i < major; ++i) {
+                        offset += step;
+                        error += minor;
+                        if (error >= major) {
+                            error -= major;
+                            offset += extra;
+                        }
+                        const int tile = map.tiles[offset];
+                        if (tile && tile != TRANSPARENT_TILE) {
+                            wallhit = true;
+                            break;
+                        }
+                    }
+                    if (wallhit) continue;
+                } else
+#endif
                 if (dxabs >= dyabs) { // the line is more horizontal than vertical
 					for (int i = 0; i < dxabs; ++i) {
 						u2 -= sgn(dx);
@@ -164,8 +201,13 @@ light_t* lightSphere(int index, Sint32 x, Sint32 y, Sint32 radius, float r, floa
     b = b * 255.f;
     a = a * 255.f;
 
+#ifdef BARONY_PS3
+    for (int u = x - radius; u <= x + radius; ++u) {
+        for (int v = y - radius; v <= y + radius; ++v) {
+#else
 	for (int v = y - radius; v <= y + radius; ++v) {
 		for (int u = x - radius; u <= x + radius; ++u) {
+#endif
 			if (u >= 0 && v >= 0 && u < map.width && v < map.height) {
 				const int dx = u - x;
 				const int dy = v - y;

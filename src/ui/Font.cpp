@@ -12,6 +12,12 @@
 
 const char* Font::defaultFont = "lang/en.ttf#24";
 
+#ifdef BARONY_PS3
+// Limit additional SDL_ttf glyph caches to the small HUD faces.
+static unsigned outlineFaces = 0;
+static constexpr unsigned maxOutlineFaces = 12;
+#endif
+
 Font::Font(const char* _name) {
 	name = _name;
 	size_t index = name.find('#');
@@ -54,9 +60,27 @@ Font::Font(const char* _name) {
 	}
 	//TTF_SetFontHinting(font, TTF_HINTING_MONO);
 	TTF_SetFontKerning(font, 1);
+#ifdef BARONY_PS3
+	// SDL_ttf flushes all glyphs on every outline change. A second face
+	// shares the open font's bytes but keeps its own outlined glyphs.
+	if (outlineSize > 0 && outlineSize <= 2 && pointSize <= 32 && outlineFaces < maxOutlineFaces) {
+		outlineFont = barony::platform::openFont(path.c_str(), pointSize);
+		if (outlineFont) {
+			TTF_SetFontKerning(outlineFont, 1);
+			TTF_SetFontOutline(outlineFont, outlineSize);
+			++outlineFaces;
+		}
+	}
+#endif
 }
 
 Font::~Font() {
+#ifdef BARONY_PS3
+	if (outlineFont) {
+		barony::platform::closeFont(outlineFont);
+		--outlineFaces;
+	}
+#endif
 	if (font) {
 #ifdef BARONY_PS3
         barony::platform::closeFont(font);

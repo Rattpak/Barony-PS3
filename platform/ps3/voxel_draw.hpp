@@ -1,6 +1,7 @@
 #pragma once
 #include "render.hpp"
 #include "gpu/mesh.hpp"
+#include "voxel_faces.hpp"
 #include "src/engine/voxel_mesh.hpp"
 
 namespace barony::render::models {
@@ -66,7 +67,10 @@ inline gpu::mesh::Result draw(State state,const Program& p,const voxels::View& v
         state.linear=true;
         state.repeat=false;
     }
-    const gpu::mesh::Source source{ctx.array,voxels::store.revision(),view.vertexCount(),&view,pack};
-    return gpu::mesh::draw(state,source,transform(p,!p.bright,mvp),scene);
+    gpu::mesh::Source source{ctx.array,voxels::store.revision(),view.vertexCount(),&view,pack};
+    const auto matrix=transform(p,!p.bright,mvp);
+    gpu::mesh::Slices slices;
+    if(faces::select(slices,state,view,source.slot,source.revision,matrix)) source.visible=&slices;
+    return gpu::mesh::draw(state,source,matrix,scene);
 }
 }

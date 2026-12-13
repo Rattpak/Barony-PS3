@@ -203,6 +203,26 @@ def verify_walk(rows, loaded, first=1, destination=3, detour=0):
             require(len(switches) >= 2, "secret gate levers missing")
 
 
+def check_playthrough(rows, log):
+    events = {row["stage"]: fields(row) for row in rows if row["stage"] in {"title", "menu"}}
+    require(events["title"]["assigned"] == 0 and events["menu"]["assigned"] == 1,
+            "title must bind a new controller and confirm with one press")
+    require(log.count("[startup] title confirm ms ") == 1, "missing or repeated title activation")
+    casts = re.findall(r"^BNY_SLOW staff=(\d+) valid=(\d+) moved=(\d+)$", log, re.M)
+    require(casts == [("1", "1", "1"), ("0", "1", "1")],
+            "expected both Slow projectiles to advance on the first tick")
+    effects = re.findall(r"^BNY_EFFECTS accepted=(\d+) dropped=(\d+) ambience_full=(\d+) "
+                         r"ready=(\d+) hits=(\d+)$", log, re.M)
+    require(len(effects) == 1, "missing effect counters")
+    accepted, dropped, ambient, ready, hits = map(int, effects[0])
+    require(accepted and ready == 22 and hits, "effect preload was not exercised")
+    require(not dropped, "gameplay or interface effect dropped during the encounter")
+    require(re.search(r"^BNY_AUDIO names=860 tracks=\d+ decoded=\d+ errors=0 blocks=[1-9]\d* late=0$",
+                      log, re.M), "audio decoder or output error")
+    print(f"PASS first Cross and both Slow casts. Effects accepted={accepted} dropped={dropped} "
+          f"ambience_full={ambient} ready={ready} hits={hits}")
+
+
 def check(folder):
     info = json.loads((folder/"build.json").read_text())
     log = (folder/"tty.log").read_text(encoding="utf-8", errors="replace")
@@ -232,6 +252,9 @@ def check(folder):
     if scenario in check_native.PAIR:
         check_native.check(folder, info, rows, log)
         if scenario == "nativedeath":
+            identity = folder / "identity.h"
+            if identity.is_file() and "#define BARONY_SLOW_PROBE 1" in identity.read_text():
+                check_playthrough(rows, log)
             return check_survival.check(folder, info, rows, fields)
     by_stage = {r["stage"]:r for r in rows}
     def values(name, **expected):

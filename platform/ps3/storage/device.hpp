@@ -46,10 +46,12 @@ void discardCachedReads() noexcept;
 // Called only inside the serialized profile gate.
 #if (defined(BARONY_PS3) || defined(BARONY_SAVEDATA_TEST)) && \
     (!defined(BARONY_PS3_DEBUG_PROFILE) || defined(BARONY_NATIVE_GAME)) && !defined(BARONY_PS3_STORAGE_PROBE)
+inline constexpr bool nativeWorker = true;
 bool foregroundThread() noexcept;
 bool startProfileWorker(void (*work)()) noexcept;
 bool joinProfileWorker() noexcept;
 #else
+inline constexpr bool nativeWorker = false;
 inline bool foregroundThread() noexcept { return false; }
 inline bool startProfileWorker(void (*)()) noexcept { return false; }
 inline bool joinProfileWorker() noexcept { return true; }

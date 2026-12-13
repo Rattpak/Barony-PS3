@@ -10350,6 +10350,7 @@ void createWorldTooltipPrompts(const int player)
 	barony::ui::warmInteractionPrompt(bindings.getGlyphPathForBinding("Use", true),
 		bindings.getGlyphPathForBinding("Use", false));
 	barony::ui::warmFeedback();
+	barony::ui::warmCombatFeedback(Player::SkillSheet_t::skillSheetData.skillEntries, bindings);
 #endif
 	auto& hud_t = players[player]->hud;
 	auto& worldTooltipFrame = hud_t.worldTooltipFrame;

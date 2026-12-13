@@ -6,6 +6,9 @@
 #include "Frame.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/ui/lookup.hpp"
+#ifndef BARONY_TEST_IMAGE_IO
+#include "platform/ps3/draw_backend.hpp"
+#endif
 #ifdef BARONY_PS3_DEBUG_PROFILE
 #include "platform/ps3/metrics/engine.hpp"
 #if !defined(NDEBUG) && !defined(BARONY_TEST_IMAGE_IO)
@@ -438,6 +441,15 @@ void Image::draw(GLuint texid, int textureWidth, int textureHeight,
     
     // bind shader, etc.
     setupGL(texid, color);
+#ifdef BARONY_PS3
+    if (barony::render::imageQuad({src->x,src->y,src->w,src->h},
+        {dest.x,dest.y,dest.w,dest.h}, textureWidth, textureHeight, viewport.w, viewport.h)) {
+        if (!drawingGui) {
+            GL_CHECK_ERR(glDisable(GL_BLEND));
+        }
+        return;
+    }
+#endif
     vec4_t v;
     mat4x4 m;
     

@@ -56,6 +56,8 @@ void shutdown();
 bool present();
 // No clears or draws since the last flip, and no offscreen target bound.
 bool betweenFrames();
+// Start a UI-only frame from the last display buffer, entirely in RSX memory.
+bool repeatFrame();
 Stats stats();
 
 // Texture bytes are copied before return. Null source creates a zeroed image.

@@ -21,6 +21,10 @@ inline constexpr const char* commonFeedback[] = {
     "*#images/ui/Inventory/tooltips/Hover_TL00.png",
     "*#images/ui/Inventory/tooltips/Hover_T00.png",
     "*#images/ui/Inventory/tooltips/Hover_TR00.png",
+    // A wrapped item name uses the taller header, even in the world HUD.
+    "*#images/ui/Inventory/tooltips/Hover_TL00_2x.png",
+    "*#images/ui/Inventory/tooltips/Hover_T00_2x.png",
+    "*#images/ui/Inventory/tooltips/Hover_TR00_2x.png",
     "*#images/ui/Inventory/tooltips/Hover_L00.png",
     "*#images/ui/Inventory/tooltips/Hover_C00.png",
     "*#images/ui/Inventory/tooltips/Hover_R00.png",
@@ -59,7 +63,7 @@ inline constexpr const char* commonFeedback[] = {
     "*#images/ui/HUD/hpmpbars/HUD_Bars_HPEnd_F03.png",
     "*#images/ui/HUD/hpmpbars/HUD_Bars_HPEnd_F04.png",
     "*images/ui/HUD/statusfx/bleed.png",
-    // Common skill-up backgrounds. Individual skill icons stay on demand.
+    // Common skill-up backgrounds. The skill entries supply the foregrounds.
     "#*images/ui/SkillSheet/UI_Skills_Icons_BG00_00.png",
     "#*images/ui/SkillSheet/UI_Skills_Icons_BG20_00.png",
     "*images/ui/HUD/HUD_SkillUp_BG_00.png",
@@ -85,5 +89,63 @@ inline void warmFeedback() {
     for (const auto* path : commonFeedback) {
         if (auto* image = Image::get(path)) (void)image->getSurf();
     }
+}
+
+// First spell learn, mana use and skill gain can each request several
+// new images on adjacent frames. Preserve the exact sampler prefix of
+// each HUD widget. All these surfaces remain eligible for normal eviction.
+inline constexpr const char* spellFeedback[] = {
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPBot_01.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPMid_01.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPEnd_F01.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPBot_02.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPMid_02.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPEnd_F02.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPBot_03.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPMid_03.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPEnd_F03.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPEnd_F04.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPEnd_F00.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPEnd_F00b.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPEnd_F00c.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_MPEnd_F00d.png",
+    "*#images/ui/HUD/xpbar/HUD_Exp_SandCap_00a.png",
+    "*#images/ui/HUD/xpbar/HUD_Exp_SandCap_00b.png",
+    "*#images/ui/HUD/xpbar/HUD_Exp_SandCap_00c.png",
+    "*#images/ui/HUD/xpbar/HUD_Exp_SandCap_00d.png",
+    "#*images/ui/HUD/HUD_NewSpell_Border_00.png",
+    "*images/ui/HUD/HUD_NewSpell_BG_00.png",
+    "#*images/ui/HUD/HUD_NewSpell_BG_Cap_00.png",
+    "*#images/ui/HUD/HUD_NewSpell_Gleam_00.png",
+    "*#images/ui/HUD/HUD_NewSpell_Gleam_01.png",
+    "*#images/ui/HUD/HUD_NewSpell_Gleam_02.png",
+    "*#images/ui/HUD/HUD_NewSpell_Gleam_03.png",
+    "*#images/ui/HUD/HUD_NewSpell_Gleam_04.png",
+    "*#images/ui/Inventory/tooltips/Hover_T00_TitleOnly.png",
+    "*#images/ui/Inventory/tooltips/Hover_TL00_TitleOnly.png",
+    "*#images/ui/Inventory/tooltips/Hover_TR00_TitleOnly.png",
+    "*#images/ui/Inventory/Selector_TL.png",
+    "*#images/ui/Inventory/Selector_TR.png",
+    "*#images/ui/Inventory/Selector_BL.png",
+    "*#images/ui/Inventory/Selector_BR.png",
+    "images/ui/Inventory/tooltips/spell_levelup.png",
+    "images/ui/Inventory/tooltips/ExclamationAnim00.png",
+    "images/ui/Inventory/tooltips/ExclamationAnim01.png",
+    "images/ui/Inventory/tooltips/ExclamationAnim02.png",
+    "*#images/ui/Shop/Button_X_00.png",
+};
+
+template<class Skills, class Bindings>
+inline void warmCombatFeedback(const Skills& skills, const Bindings& bindings) {
+    const auto warm = [](const char* key) {
+        if (auto* image = Image::get(key)) (void)image->getSurf();
+    };
+    for (const auto* path : spellFeedback) warm(path);
+    // Use the live skill definitions and player bindings. Leave legendary
+    // variants and spell-specific item art on their normal demand path.
+    for (const auto& skill : skills) warm(skill.skillIconPath.c_str());
+    warm(bindings.getGlyphPathForBinding("Interact Tooltip Next", false).c_str());
+    warm(bindings.getGlyphPathForBinding("Interact Tooltip Next", true).c_str());
+    warm(bindings.getGlyphPathForBinding("Hotbar Up / Select", true).c_str());
 }
 } // namespace barony::ui

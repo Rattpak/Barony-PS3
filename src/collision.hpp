@@ -32,6 +32,8 @@ bool entityInsideEntity(Entity* entity1, Entity* entity2);
 bool entityInsideSomething(Entity* entity);
 int barony_clear(real_t tx, real_t ty, Entity* my);
 real_t clipMove(real_t* x, real_t* y, real_t vx, real_t vy, Entity* my);
+// Move the projectile and report whether its requested step was obstructed.
+bool clipProjectile(Entity* projectile, real_t vx, real_t vy);
 Entity* findEntityInLine(Entity* my, real_t x1, real_t y1, real_t angle, int entities, Entity* target, list_t* entityListToUse = nullptr);
 real_t lineTrace(Entity* my, real_t x1, real_t y1, real_t angle, real_t range, int entities, bool ground);
 real_t lineTraceTarget(Entity* my, real_t x1, real_t y1, real_t angle, real_t range, int entities, bool ground, Entity* target, list_t* entityListToUse = nullptr); //If the linetrace function encounters the linetrace entity, it returns even if it's invisible or passable.

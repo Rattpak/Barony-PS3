@@ -69,7 +69,7 @@ def phases(samples, events, scenario):
     # Follow route.py's open start and inclusive ladder tick. Give each leg
     # a separate identity, even on adjacent secret and regular floors.
     legs = []
-    if scenario in ("walk", "journey", "detour", "citadel", "battle", "survival"):
+    if scenario in ("walk", "journey", "detour", "citadel", "battle", "survival", "nativedeath"):
         route = [e for e in events if e["stage"] in ("walk_start", "walk_ladder", "walk_portal")]
         require(route and len(route) % 2 == 0, "incomplete route")
         for start, end in zip(route[::2], route[1::2]):

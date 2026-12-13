@@ -78,6 +78,7 @@ struct Device {
     uint32_t meshBase;
 #ifndef NDEBUG
     uint64_t indexedVertices,flatVertices;
+    uint64_t modelInputs,skippedInputs,extraSpans;
     unsigned rejectedModels;
 #endif
     bool usingMesh;
@@ -101,7 +102,7 @@ s32 rejectRollover(gcmContextData*, u32 count)
 int startArena(void* allocation)
 {
     namespace a = detail::arena;
-    static_assert(Display::kMiB==a::mapping && Display::kCommands==a::defaults);
+    static_assert(Display::kMiB==a::alignment && Display::kCommands==a::defaults);
     const auto base = a::effective(uintptr_t(display.memory.ioAddress));
     if (!a::validMemory(uintptr_t(allocation), base, display.memory.ioSize,
                         a::effective(uintptr_t(display.memory.localAddress)), display.memory.localSize))
@@ -466,9 +467,9 @@ bool init()
 {
     if (device.started) return device.ready;
     device.started = true;
-    void *io = memalign(Display::kMiB, Display::kMiB);
+    void *io = memalign(detail::arena::alignment, detail::arena::mapping);
     if (!io) return fail("io_alloc");
-    const int initResult = display.initDevice(io);
+    const int initResult = display.initDevice(io, detail::arena::mapping);
     if (initResult) {
         free(io);
         return fail("gcm_init", initResult);
@@ -866,13 +867,30 @@ mesh::Result mesh::draw(const State &state, const Source &source, const Transfor
     bindState(state,layout,texture,texture!=nullptr,scene,true);
     rsxLoadVertexProgramParameterBlock(ctx,0,13,&transform.rows[0][0]);
     const auto& entry=cache.find(source);
-    unsigned start=entry.first, remaining=source.count;
+    const auto* visible=source.visible;
+    if (visible && (!state.cullBack || !visible->valid(source.count))) visible=nullptr;
+    unsigned start=entry.first, remaining=visible ? 0 : source.count, span=0;
 #ifndef NDEBUG
-    (entry.indexed ? device.indexedVertices : device.flatVertices)+=source.count;
+    device.modelInputs+=source.count;
+    if (visible) {
+        device.skippedInputs+=source.count;
+        device.extraSpans+=visible->size-1;
+    }
 #endif
-    while (remaining) {
+    while (remaining || (visible && span<visible->size)) {
+        if (!remaining) {
+            const auto& range=visible->spans[span++];
+            start=entry.first+(entry.indexed ? range.first/6*4 : range.first);
+            remaining=range.count;
+#ifndef NDEBUG
+            device.skippedInputs-=remaining;
+#endif
+        }
         if (!reserve(256)) return Result::Failed;
         const unsigned chunk=remaining<streamSize ? remaining : streamSize;
+#ifndef NDEBUG
+        (entry.indexed ? device.indexedVertices : device.flatVertices)+=chunk;
+#endif
         device.touched = true;
         // At most 8 base words, 10 aligned index words and 192 batch words.
         const auto base=device.meshOffset+(entry.indexed ? start*sizeof(Vertex) : 0);
@@ -943,17 +961,15 @@ template<class Consume>
 static bool transferCurrent(Consume consume)
 {
     if (!device.ready || !synchronize(false)) return false;
-    // The first quarter of the IO mapping belongs to the default FIFO.
-    // The upper half is unused except during synchronous diagnostic captures.
-    constexpr uint32_t bytes = Display::kMiB / 2;
-    static_assert(Display::kCommands <= Display::kMiB - bytes);
-    static_assert(detail::arena::scratch == Display::kMiB - bytes);
-    if (!display.memory.ioAddress || display.memory.ioSize < Display::kMiB)
+    // The capture area is disjoint from both command contexts.
+    constexpr uint32_t bytes = detail::arena::mapping - detail::arena::scratch;
+    static_assert(bytes == Display::kMiB / 2);
+    if (!display.memory.ioAddress || display.memory.ioSize < detail::arena::mapping)
         return fail("capture_mapping");
     auto *scratch = reinterpret_cast<uint32_t *>(
-        static_cast<uint8_t *>(display.memory.ioAddress) + Display::kMiB - bytes);
+        static_cast<uint8_t *>(display.memory.ioAddress) + detail::arena::scratch);
     uint32_t destination = 0;
-    if (gcmAddressToOffset(scratch, &destination) || destination != Display::kMiB - bytes)
+    if (gcmAddressToOffset(scratch, &destination) || destination != detail::arena::scratch)
         return fail("capture_offset");
     const auto *t = device.target;
     const uint32_t source = t ? t->info.offset : display.color[device.back];
@@ -1042,6 +1058,22 @@ bool betweenFrames()
     return device.ready && !device.target && !device.touched;
 }
 
+bool repeatFrame()
+{
+    if (!betweenFrames() || !reserve(64)) return false;
+    // The preceding WaitFlip protects both buffers. Use the explicit copy
+    // commands (as in transferCurrent) and order the following 3D clears
+    // after the copy. No CPU readback or extra full-size texture.
+    auto *ctx = display.context;
+    rsxSetTransferDataMode(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL);
+    rsxSetTransferDataFormat(ctx, display.pitch, display.pitch, display.w * 4, display.h, 1, 1);
+    rsxSetTransferDataOffset(ctx, display.color[device.back], display.color[device.back ^ 1]);
+    rsxSetReferenceCommand(ctx, display.control->ref + 1);
+    device.commands.reset();
+    device.touched = true;
+    return true;
+}
+
 bool present()
 {
     if (device.target) return fail("present_offscreen");
@@ -1098,6 +1130,12 @@ void shutdown()
 {
 #ifndef NDEBUG
     device.deferred.discard();
+    if (device.ready && device.modelInputs) {
+        std::printf("BNY_FACES skipped=%llu inputs=%llu extra=%llu\n",
+                    static_cast<unsigned long long>(device.skippedInputs),
+                    static_cast<unsigned long long>(device.modelInputs),
+                    static_cast<unsigned long long>(device.extraSpans));
+    }
     if (device.ready && mesh::detail::useIndices) {
         std::printf("BNY_INDEX indexed=%llu flat=%llu rejected=%u saved=%llu\n",
                     static_cast<unsigned long long>(device.indexedVertices),

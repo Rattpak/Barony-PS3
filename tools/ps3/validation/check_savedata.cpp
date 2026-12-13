@@ -884,6 +884,18 @@ void checkCallbacks() {
     at = calls;
     assert(eraseOnDeath(sp.c_str()) == Result::ok && erase(sp.c_str()) == Result::ok);
     assert(!deathPending() && !pollDeath(completed) && calls == at);
+    assert(!exists(sp.c_str()) && calls == at);
+    // An unregistered thread cannot launch the native profile worker.
+    // The dead slot must still vanish without foreground access, and
+    // the next ordered write must be safe against a late deletion.
+    assert(write(sp.c_str(), value, 1000) == Result::ok);
+    at = calls;
+    std::thread noWorker([&] { assert(eraseOnDeath(sp.c_str()) == Result::ok); });
+    noWorker.join();
+    assert(deathPending() && !mayContainSave(sp.c_str()) && !exists(sp.c_str()) && calls == at);
+    assert(write(sp.c_str(), value, 1001) == Result::ok && calls == at + 6);
+    assert(pollDeath(completed) && completed == Result::ok && !deathPending());
+    assert(read(sp.c_str(), data, time) == Result::ok && data == value && time == 1001);
     const auto beforeCancel = disk;
     cancelSave = true;
     assert(eraseOnDeath(path.c_str()) == Result::ok);

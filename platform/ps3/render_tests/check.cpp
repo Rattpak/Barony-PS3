@@ -320,6 +320,32 @@ void ui()
     glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     submit();
     CHECK(last().state.alphaBlend==gpu::AlphaBlend::SourceAlpha && record::uploads==1);
+    // Compare the PS3 rectangle path with the exact mesh and matrices in
+    // Image::draw. Cover flipped render targets and partially cropped icons.
+    mesh({0,-1,0, 1,-1,0, 1,0,0, 0,-1,0, 1,0,0, 0,0,0});
+    for (bool target : {false,true}) {
+        render::findTexture(id)->target=target;
+        for (int i=0;i<40;++i) {
+            gpu::Rect src{i,3,87-i,29}, dst{33-i,i-8,67,51+i};
+            Mat v=identity, pr=identity, se=identity;
+            v[0]=dst.w; v[5]=dst.h; v[12]=dst.x; v[13]=720-dst.y;
+            pr[0]=2.f/1280; pr[5]=2.f/720; pr[12]=pr[13]=-1;
+            se[0]=float(src.w)/137; se[5]=float(src.h)/73;
+            se[12]=float(src.x)/137; se[13]=float(src.y)/73;
+            matrix(p,"uView",v); matrix(p,"uProj",pr); matrix(p,"uSection",se);
+            submit();
+            const auto reference=last();
+            CHECK(render::imageQuad(src,dst,137,73,1280,720));
+            checkError();
+            const auto& actual=last();
+            CHECK(actual.vertices.size()==6 && actual.state.texture==reference.state.texture);
+            CHECK(actual.state.scissor.y==reference.state.scissor.y && actual.state.linear);
+            CHECK(actual.state.blend && !actual.state.repeat && !actual.state.alphaTest);
+            CHECK(!std::memcmp(actual.vertices.data(),reference.vertices.data(),6*sizeof(gpu::Vertex)));
+        }
+    }
+    render::findTexture(id)->target=false;
+    CHECK(!render::imageQuad({},{},0,0,1280,720));
     glDeleteTextures(1,&id);
     CHECK(record::releases==1);
     auto map=shader("minimap shader");

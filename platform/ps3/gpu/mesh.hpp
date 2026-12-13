@@ -7,10 +7,29 @@ namespace barony::gpu::mesh {
 struct Vertex { float x,y,z,w,r,g,b,a; };
 static_assert(sizeof(Vertex)==32);
 using Pack=void (*)(const void*, unsigned first, unsigned count, Vertex* destination);
+// Optional intervals of complete faces within an immutable model. The cache
+// still holds the entire model so a different view never requires an upload.
+struct Slices {
+    struct Span { unsigned first, count; };
+    Span spans[3];
+    unsigned size=0;
+    bool valid(unsigned vertices) const {
+        if (!size || size>3) return false;
+        unsigned end=0;
+        for (unsigned i=0;i<size;++i) {
+            const auto& s=spans[i];
+            if (s.first<end || s.first>vertices || !s.count || s.count>vertices-s.first ||
+                s.first%6 || s.count%6) return false;
+            end=s.first+s.count;
+        }
+        return true;
+    }
+};
 struct Source {
     uint32_t slot,revision,count;
     const void *data;
     Pack pack;
+    const Slices *visible=nullptr;
 };
 struct Transform {
     // Four model-view-projection rows, three RGB remap rows, two UV rows

@@ -28,6 +28,8 @@ class Metrics(unittest.TestCase):
         self.assertEqual(active["stalls_50ms"], 2)
         self.assertEqual(active["stalls_100ms"], 1)
         self.assertEqual(active["over_30fps_budget"], 3)
+        self.assertEqual(active["outside_gpu_wait"], dict(
+            valid_frames=5, p50_ms=30, p95_ms=69, within_70hz=0, within_60hz=2))
         self.assertEqual(active["worst"][0]["frame"], 6)
         self.assertEqual(active["ticks_per_second"], 50)
         self.assertEqual(active["tick_resets"], 0)

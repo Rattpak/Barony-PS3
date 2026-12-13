@@ -2639,6 +2639,7 @@ static void changeLevel() {
 		players[i]->compendiumProgress.playerGameTimeTotal = 0;
 	}
 
+	presentLevelTransition(90);
 	if ( gameModeManager.allowsSaves() )
 	{
 		saveGame();
@@ -2649,6 +2650,7 @@ static void changeLevel() {
 #ifdef LOCAL_ACHIEVEMENTS
 	LocalAchievements_t::writeToFile();
 #endif
+	presentLevelTransition(100);
 	printlog("Done.\n");
 
 	if ( !strncmp(map.name, "Mages Guild", 11) )

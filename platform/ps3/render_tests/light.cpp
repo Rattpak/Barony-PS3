@@ -107,6 +107,21 @@ static void benchmark(const std::vector<Source>& lights, int density) {
 }
 
 int main(int argc, char**) {
+    // Cover every shared row, the first radius outside the table and
+    // adjacent modded exponents. Repeat accesses to exercise both caches.
+    for (int r = 1; r <= 10; ++r) {
+        for (float e : {0.5f, 0.6f, 0.65f, 0.7f, 0.8f, 1.f, std::nextafter(0.7f, 1.f)}) {
+            barony::render::LightFalloff attenuation(r, e);
+            for (int d = 0; d <= 2 * r * r + 1; ++d) {
+                const float dist = e == 1.f ? float(d) : powf(float(d), e);
+                const float expected = std::min<float>(dist / r, 1.f);
+                if (attenuation(d) != expected || attenuation(d) != expected) {
+                    std::fprintf(stderr, "FAIL attenuation radius=%d exponent=%g distance=%d\n", r, e, d);
+                    return 3;
+                }
+            }
+        }
+    }
     std::vector<Source> installed, tests;
     Source s{};
     while (std::scanf("%d %f %f %f %f %f %d", &s.radius, &s.r, &s.g, &s.b, &s.a,

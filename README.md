@@ -13,9 +13,9 @@ These observations come from development builds on a physical PS3 running DEX fi
 | Area | Evidence and limits |
 | --- | --- |
 | Single player | Scripted play covered character creation, inventory, combat and eleven successive regular level exits. The Gnomish Mines were tested separately. |
-| Graphics | A scripted two-floor run at 1080p averaged 54.9 displayed fps during movement. Quiet scenes approached 60 fps. Busy rooms can still drop below that. The measurement excludes loading and test captures. |
+| Graphics | A scripted two-floor run at 1080p averaged 58.4 fps during movement, excluding loads and test captures. Busy rooms can still drop below 60 fps. |
 | Audio | Stereo output with streamed music and effects. A listener confirmed clear music and menu sounds on the console. |
-| Saves | Tested a cold reload, death, deletion of both save copies, score recording and restart. Some profile reads, score writes and level changes still pause play. |
+| Saves | Tested a cold reload, death, deletion of both save copies, score recording and restart. The death camera keeps moving while the save updates. Some profile operations still pause play. |
 | Controllers | DualShock 3 input uses Barony's controller bindings. Two virtual controllers exercised split screen. Extended play with two physical pads needs testing. |
 | Networking | A matching Windows reference build and PS3 each hosted a two-player LAN session. Coverage includes joining, movement and disconnecting. Internet play, Steam matchmaking and compatibility with the retail Steam client are unsupported. |
 

@@ -55,7 +55,7 @@ def windows(samples, events, header, detour=False):
     return report
 
 
-def combat(samples, events, header):
+def combat(samples, events, header, read_check=None):
     # Two distinct resets bracket a complete Wizard game and its restart.
     resets = [i for i, s in enumerate(samples) if s.tick_delta is None]
     require(len(resets) == 2, "expected start and restart")
@@ -69,21 +69,39 @@ def combat(samples, events, header):
     section = [s for s in arena if ticks[0] < s.tick <= ticks[-1]]
     require(section and all(s.phase in ('active', 'capture') for s in section), "unexpected fight phase")
     live = [s for s in section if s.phase != 'capture']
+    # The native test deliberately cold-reads the first-floor save after
+    # capture. Its next submission includes that check. Only split this
+    # specific interval when a read marker matches the readiness event.
+    probe = None
+    if read_check and live and (live[0].frame, ticks[0]) == (read_check[0] + 1, read_check[1]):
+        probe = live.pop(0)
     require(live, "no active fight frames")
-    return dict(ticks=ticks, encounter=stats(live, header),
-                capture_seconds=sum(s.dt for s in section if s.phase == 'capture') / 1e6)
+    result = dict(ticks=ticks, encounter=stats(live, header),
+                  capture_seconds=sum(s.dt for s in section if s.phase == 'capture') / 1e6)
+    if probe:
+        result['cold_check_interval'] = dict(frame=probe.frame, ms=probe.dt/1000)
+    return result
 
 
 def measure(path):
     build = json.loads((path / 'build.json').read_bytes())
     result = json.loads((path / 'assessment.json').read_bytes())
     require(build['run'] == result['run'] == path.name and result['status'] == 'PASS' and
-            build['scenario'] in ('walk', 'journey', 'detour', 'citadel', 'survival'), 'need a passing DEX route or survival run')
+            build['scenario'] in ('walk', 'journey', 'detour', 'citadel', 'survival', 'nativedeath'), 'need a passing DEX route or survival run')
     with (path / 'tty.log').open(encoding='utf-8-sig', errors='replace') as log:
         header, samples, dropped = decode(log, build)
     require(dropped == 0, "missing samples")
-    if build['scenario'] == 'survival':
-        report = combat(samples, result['events'], header)
+    if build['scenario'] in ('survival', 'nativedeath'):
+        read_check = None
+        if build['scenario'] == 'nativedeath':
+            ready = next(e for e in result['events'] if e['stage'] == 'survival_ready')
+            frame = re.search(r'\bfr=(\d+)\b', ready['detail'])
+            if frame:
+                marker = f"BNY_WAIT frame={frame[1]} tick={ready['tick']} write=0"
+                with (path / 'tty.log').open(encoding='utf-8-sig', errors='replace') as log:
+                    if any(line.strip() == marker for line in log):
+                        read_check = int(frame[1]), ready['tick']
+        report = combat(samples, result['events'], header, read_check)
     else:
         report = windows(samples, result['events'], header, build['scenario'] == 'detour')
     report['identity'] = header

@@ -18,6 +18,7 @@
 #include "scores.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/storage/slots.hpp"
+#include "platform/ps3/game.hpp"
 #endif
 #include "items.hpp"
 #include "interface/interface.hpp"
@@ -2531,6 +2532,7 @@ static int deletePS3Save(int gametype, int saveIndex, bool death)
 void deleteSaveOnDeath(int gametype)
 {
 #ifdef BARONY_PS3
+	barony::platform::setDeathCamera(true);
 	deletePS3Save(gametype, savegameCurrentFileIndex, true);
 #else
 	deleteSaveGame(gametype);
