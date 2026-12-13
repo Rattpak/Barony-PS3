@@ -1,0 +1,925 @@
+#include "gpu.hpp"
+#include "layout.hpp"
+#include "commands.hpp"
+#include "frame_reserve.hpp"
+#include "tone.hpp"
+#include "mesh.hpp"
+#include "overlay.hpp"
+#ifndef NDEBUG
+#include "capture.hpp"
+#include "eye.hpp"
+#include "fifo_arena.hpp"
+#endif
+#include "display.hpp"
+#include "barony_programs.h"
+#include <malloc.h>
+#include <stdlib.h>
+
+namespace barony::gpu {
+namespace {
+using detail::Display;
+
+// The stream is append-only until a backend fence. Split long draws on
+// triangle boundaries and wait before reusing even one byte of the stream.
+constexpr unsigned streamSize = 49152;
+constexpr unsigned slots = 16384;
+constexpr unsigned clearMask = GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A;
+constexpr uint8_t targetLabel = Display::kFence + 1;
+static_assert(sizeof(Vertex) == 40 && offsetof(Vertex, u) == 16 && offsetof(Vertex, r) == 24);
+
+struct Texture {
+    gcmTexture info;
+    void *memory;
+    uint32_t handle, lastUse, depthOffset;
+    uint16_t next, generation;
+};
+
+struct Fragment {
+    const rsxFragmentProgram *program;
+    uint32_t offset;
+};
+
+struct Device {
+    Display display;
+    detail::CommandState commands;
+    const uint32_t *submitted;
+    bool started, ready, dirtyTextures, usingBias, touched;
+    unsigned back, cursor;
+#ifndef NDEBUG
+    unsigned frameWords, eyeWidth;
+    detail::DeferredFrame deferred;
+#endif
+    uint32_t serial, vertexOffset, barrier;
+    uint16_t freeHead, retiredHead;
+    Texture textures[slots + 1]; // zero is the null handle and list terminator
+    Texture *target;
+    Vertex *stream;
+    Bias *biases;
+    uint32_t biasOffset;
+    const rsxVertexProgram *vertex, *lit;
+    void *vertexCode, *litCode;
+    Fragment solid, modulate, compose;
+    Fragment sceneSolid, sceneModulate, sceneCompose;
+    gcmTexture tone;
+    const rsxVertexProgram *meshProgram;
+    void *meshCode;
+    mesh::Vertex *meshStream;
+    mesh::detail::Cache meshCache;
+    mesh::Stats meshStats;
+    uint32_t meshOffset;
+    bool usingMesh;
+    Stats counters;
+};
+Device device{};
+Display &display = device.display;
+
+#ifndef NDEBUG
+volatile unsigned arenaOverflow = 0;
+
+// Only our explicit, bounded GET checks may roll the buffer. An
+// underestimated command group must never call the default ring callback.
+s32 rejectRollover(gcmContextData*, u32 count)
+{
+    arenaOverflow = count ? count : 1;
+    return -1;
+}
+
+// Positive results reject the trial before changing any active state.
+// Once switching has started, do not submit more commands on a failure.
+int startArena(void* allocation)
+{
+    namespace a = detail::arena;
+    static_assert(Display::kMiB==a::mapping && Display::kCommands==a::defaults);
+    const auto base = a::effective(uintptr_t(display.memory.ioAddress));
+    if (!a::validMemory(uintptr_t(allocation), base, display.memory.ioSize,
+                        a::effective(uintptr_t(display.memory.localAddress)), display.memory.localSize))
+        return 1;
+    auto *old = display.context;
+    const auto first = a::effective(uintptr_t(old->begin))-base;
+    const auto limit = a::effective(uintptr_t(old->end))-base;
+    auto *cursor = old->current;
+    const auto tail = uintptr_t(cursor)-base;
+    if (old!=gGcmContext || cursor!=rsxGetCurrentBuffer() ||
+        !a::validOriginal(first, uintptr_t(display.queueStart)-base, tail, limit) ||
+        !a::separate(base, uintptr_t(old), sizeof(*old)) ||
+        !a::separate(base, uintptr_t(display.control), sizeof(*display.control)) ||
+        !a::separate(base, uintptr_t(display.fence), sizeof(*display.fence)) ||
+        !a::separate(base, uintptr_t(gcmGetLabelAddress(targetLabel)), sizeof(uint32_t))) return 2;
+    const auto mapped = [base](unsigned expected) {
+        uint32_t actual = 0;
+        return !gcmAddressToOffset(reinterpret_cast<void*>(base+expected), &actual) &&
+               actual==expected;
+    };
+    if (display.queueOffset!=uintptr_t(display.queueStart)-base ||
+        !mapped(first) || !mapped(display.queueOffset) || !mapped(tail) || !mapped(limit) ||
+        !a::checkOffsets(mapped)) return 3;
+
+    auto *start = reinterpret_cast<u32*>(base+a::offset);
+    // Pinned PSL1GHT accepts words in rsxSetupContextData and reserves
+    // four words at the end. Verify this and the packed callback before use.
+    gcmContextData preview{};
+    rsxSetupContextData(&preview, start, a::words, rejectRollover);
+    if (preview.begin!=start || preview.current!=start ||
+        a::effective(uintptr_t(preview.end))!=base+a::end ||
+        !preview.callback || uintptr_t(preview.callback)!=uintptr_t(rejectRollover)+16) return 4;
+    opd32 handler{};
+    memcpy(&handler, reinterpret_cast<const void*>(uintptr_t(preview.callback)), sizeof(handler));
+    if (!handler.func || !handler.rtoc) return 5;
+
+    rsxFlushBuffer(old);
+    if (display.control->put!=tail || !display.waitGet(tail)) return -1;
+    // rsxSetCurrentBuffer selects librsx's user context and accepts bytes.
+    // Install the checked bounds and callback on that same live context.
+    gcmContextData *next = nullptr;
+    rsxSetCurrentBuffer(&next, start, a::bytes);
+    if (!next || next==old || next!=gGcmContext || next->begin!=start ||
+        next->current!=start || a::effective(uintptr_t(next->end))!=base+a::offset+a::bytes-4 ||
+        !a::separate(base, uintptr_t(next), sizeof(*next))) return -2;
+    rsxSetupContextData(next, start, a::words, rejectRollover);
+    if (next->begin!=start || next->current!=start || next->end!=preview.end ||
+        next->callback!=preview.callback || rsxGetCurrentBuffer()!=start) return -3;
+    rsxSetJumpCommand(old, a::offset);
+    if (old->current!=cursor+1 || *cursor!=(0x20000000u|a::offset)) return -4;
+    rsxFlushBuffer(next);
+    if (display.control->put!=a::offset || !display.waitGet(a::offset)) return -5;
+    display.context = next;
+    display.queueStart = start;
+    display.queueOffset = a::offset;
+    device.frameWords = a::frame;
+    a::active = true;
+    return 0;
+}
+#endif
+
+bool fail(const char *stage, int code = 0, bool terminal = false)
+{
+    const unsigned n = ++device.counters.failures;
+    if (terminal || n == 1 || (n & (n - 1)) == 0)
+        printf("barony gpu failure=%s code=%08x count=%u local=%u\n",
+               stage, unsigned(code), n, display.used);
+    if (terminal) device.ready = false;
+    return false;
+}
+
+bool reserve(unsigned words)
+{
+#ifndef NDEBUG
+    if (arenaOverflow) return fail("fifo_callback", arenaOverflow, true);
+#endif
+    if (display.context->current >= display.queueStart && display.context->current < display.context->end &&
+        unsigned(display.context->end - display.context->current) > words) return true;
+    const uint64_t begin = sysGetSystemTime();
+    if (!display.reserveCommands(words)) return fail("fifo_rewind", words, true);
+    device.submitted = display.queueStart;
+    ++detail::queueStats.wraps;
+    detail::queueStats.waitUs += sysGetSystemTime() - begin;
+    return true;
+}
+
+void submitCommands(bool force=false)
+{
+    const auto *end = display.context->current;
+    if (!force && device.submitted && end-device.submitted < 512) return;
+    rsxFlushBuffer(display.context);
+    device.submitted = end;
+    ++detail::queueStats.kicks;
+}
+
+bool loadFragment(Fragment &out, const unsigned char *bytes)
+{
+    out.program = reinterpret_cast<const rsxFragmentProgram *>(bytes);
+    void *code = nullptr;
+    uint32_t size = 0;
+    rsxFragmentProgramGetUCode(out.program, &code, &size);
+    if (!code || !size) return false;
+    void *dst = display.reserveLocal(size, &out.offset);
+    if (!dst) return false;
+    memcpy(dst, code, size);
+    return true;
+}
+
+Texture *lookup(uint32_t handle)
+{
+    const unsigned index = handle & 0xffffu;
+    if (!index || index > slots || device.textures[index].handle != handle) return nullptr;
+    return &device.textures[index];
+}
+
+void reclaim(uint16_t index)
+{
+    Texture &t = device.textures[index];
+    rsxFree(t.memory);
+    t.memory = nullptr;
+    const uint32_t bytes = detail::storage(t.info.width, t.info.height, t.depthOffset != 0).bytes;
+    display.used -= bytes;
+    device.counters.textureBytes -= bytes;
+    // Never recycle a previously issued handle, even after generation wrap.
+    if (t.generation != UINT16_MAX) {
+        t.next = device.freeHead;
+        device.freeHead = index;
+    }
+}
+
+bool synchronize(bool flip)
+{
+    if (!reserve(256)) return false;
+    const uint64_t begin = sysGetSystemTime();
+    ++device.serial;
+    if (flip) {
+        const int rc = display.queueFlip(device.back, device.serial);
+        if (rc) return fail("flip", rc, true);
+    } else {
+        display.submitFence(device.serial);
+    }
+    if (!display.wait(device.serial)) return fail("fence_timeout", device.serial, true);
+    device.submitted = display.context->current;
+    ++device.counters.waits;
+    device.counters.waitUs += sysGetSystemTime() - begin;
+    device.cursor = 0;
+    while (device.retiredHead) {
+        const uint16_t index = device.retiredHead;
+        device.retiredHead = device.textures[index].next;
+        reclaim(index);
+    }
+    return true;
+}
+
+void selectProgram(bool bias, bool model=false)
+{
+    auto *ctx = display.context;
+    if (model) {
+        rsxLoadVertexProgram(ctx, device.meshProgram, device.meshCode);
+        rsxBindVertexArrayAttrib(ctx, 0, 0, device.meshOffset, sizeof(mesh::Vertex),
+                                4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        rsxBindVertexArrayAttrib(ctx, 3, 0, device.meshOffset + offsetof(mesh::Vertex,r),
+                                sizeof(mesh::Vertex), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        rsxBindVertexArrayAttrib(ctx, 8, 0, 0, 0, 0, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        rsxBindVertexArrayAttrib(ctx, 9, 0, 0, 0, 0, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        device.usingMesh = true;
+        return;
+    }
+    device.usingMesh = false;
+    rsxLoadVertexProgram(ctx, bias ? device.lit : device.vertex, bias ? device.litCode : device.vertexCode);
+    rsxBindVertexArrayAttrib(ctx, 0, 0, device.vertexOffset, sizeof(Vertex),
+                            4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, 8, 0, device.vertexOffset + offsetof(Vertex, u),
+                            sizeof(Vertex), 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, 3, 0, device.vertexOffset + offsetof(Vertex, r),
+                            sizeof(Vertex), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, 9, 0, device.biasOffset, sizeof(Bias), bias ? 4 : 0,
+                            GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+    device.usingBias = bias;
+}
+
+bool reserveState(unsigned words, const State &state, bool scene)
+{
+#ifndef NDEBUG
+    if (scene) {
+        const unsigned width = detail::eyeWidth(device.eyeWidth, state.nearDepth, state.farDepth);
+        if (width != device.tone.width) {
+            // librsx emits nine words. Offset, one-row pitch, normalized
+            // coordinates, sampler filtering and texel storage are unchanged.
+            if (!reserve(words + 9)) return false;
+            device.tone.width = width;
+            rsxLoadTexture(display.context, 1, &device.tone);
+            return true;
+        }
+    }
+#else
+    (void)state;
+    (void)scene;
+#endif
+    return reserve(words);
+}
+
+void bindState(const State &state, const detail::Layout &layout, const Texture *texture, bool bias,
+               bool scene, bool model=false)
+{
+    auto *ctx = display.context;
+    if (device.usingMesh != model || (!model && device.usingBias != bias)) selectProgram(bias,model);
+    const Rect &v = layout.bounds, &s = layout.clip;
+    using Changes=detail::CommandState;
+    const unsigned mask=device.commands.changes(state,s,bias,scene,model,device.dirtyTextures);
+    if (mask & Changes::Viewport)
+        rsxSetViewport(ctx, v.x, v.y, v.w, v.h, state.nearDepth, state.farDepth,
+                       layout.scale, layout.offset);
+    if (mask & Changes::Scissor) rsxSetScissor(ctx, s.x, s.y, s.w, s.h);
+    if (mask & Changes::Depth) {
+        rsxSetDepthTestEnable(ctx, state.depthTest);
+        rsxSetDepthWriteEnable(ctx, state.depthTest && state.depthWrite);
+    }
+    if (mask & Changes::Cull) {
+        rsxSetCullFaceEnable(ctx, state.cullBack);
+        rsxSetFrontFace(ctx, state.frontCW ? GCM_FRONTFACE_CW : GCM_FRONTFACE_CCW);
+    }
+    if (mask & Changes::Blend) rsxSetBlendEnable(ctx, state.blend);
+    if ((mask & Changes::Blend) && state.blend) {
+        const auto mode = state.alphaBlend;
+        rsxSetBlendFunc(ctx, GCM_SRC_ALPHA, GCM_ONE_MINUS_SRC_ALPHA,
+                        mode == AlphaBlend::SourceOver ? GCM_ONE : GCM_SRC_ALPHA,
+                        mode == AlphaBlend::Additive ? GCM_ONE : GCM_ONE_MINUS_SRC_ALPHA);
+    }
+    if (mask & Changes::Alpha) rsxSetAlphaTestEnable(ctx, state.alphaTest);
+    const Fragment &fp = scene
+        ? (bias ? device.sceneCompose : texture ? device.sceneModulate : device.sceneSolid)
+        : (bias ? device.compose : texture ? device.modulate : device.solid);
+    if (mask & Changes::Shader)
+        rsxLoadFragmentProgramLocation(ctx, fp.program, fp.offset, GCM_LOCATION_RSX);
+    if ((scene || texture) && device.dirtyTextures) {
+        __asm__ volatile("sync" ::: "memory");
+        rsxInvalidateTextureCache(ctx, GCM_INVALIDATE_TEXTURE);
+        device.dirtyTextures = false;
+    }
+    if (!(mask & Changes::Sampler)) return;
+    if (texture) {
+        rsxLoadTexture(ctx, 0, &texture->info);
+#ifndef NDEBUG
+        if (detail::samplerTrial.enabled) {
+            ++detail::samplerTrial.descriptors;
+            // The nine-word descriptor doesn't write the separate wrap,
+            // enable or filter registers. Each redundant pair costs two
+            // words. Preserve every texture reload and cache invalidation.
+            if (mask & Changes::KeepControls) {
+                ++detail::samplerTrial.kept;
+                return;
+            }
+        }
+#endif
+        const unsigned filter = state.linear ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST;
+        const unsigned wrap = state.repeat ? GCM_TEXTURE_REPEAT : GCM_TEXTURE_CLAMP_TO_EDGE;
+        rsxTextureFilter(ctx, 0, 0, filter, filter, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+        rsxTextureWrapMode(ctx, 0, wrap, wrap, wrap, GCM_TEXTURE_UNSIGNED_REMAP_NORMAL,
+                           GCM_TEXTURE_ZFUNC_NEVER, 0);
+    }
+    rsxTextureControl(ctx, 0, texture != nullptr, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
+}
+
+bool beginFrame()
+{
+    // Except during initial setup, the last flip fence has completed here.
+    // Reserve early to move a potential FIFO rewind ahead of scene submission.
+#ifndef NDEBUG
+    if (!reserve(device.frameWords)) return false;
+#else
+    if (!reserve(detail::normalFrameWords)) return false;
+#endif
+    device.commands.reset();
+    display.setTarget(device.back);
+    device.touched = false;
+    auto *ctx = display.context;
+    __asm__ volatile("sync" ::: "memory");
+    for (unsigned i = 0; i < 8; ++i)
+        rsxSetViewportClip(ctx, i, display.w, display.h);
+    selectProgram(false);
+    rsxSetDepthFunc(ctx, GCM_LESS);
+    rsxSetCullFace(ctx, GCM_CULL_BACK);
+    rsxSetAlphaFunc(ctx, GCM_GREATER, 0);
+    rsxSetBlendEquation(ctx, GCM_FUNC_ADD, GCM_FUNC_ADD);
+#ifndef NDEBUG
+    device.tone.width = device.eyeWidth = detail::toneEntries;
+#endif
+    rsxLoadTexture(ctx, 1, &device.tone);
+    rsxTextureFilter(ctx, 1, 0, GCM_TEXTURE_NEAREST, GCM_TEXTURE_NEAREST, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+    rsxTextureWrapMode(ctx, 1, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
+                       GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_UNSIGNED_REMAP_NORMAL,
+                       GCM_TEXTURE_ZFUNC_NEVER, 0);
+    rsxTextureControl(ctx, 1, true, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
+    device.dirtyTextures = true;
+    return true;
+}
+
+} // namespace
+
+#ifndef NDEBUG
+void detail::setEyeWidth(unsigned width)
+{
+    device.eyeWidth = width;
+}
+#endif
+
+bool init()
+{
+    if (device.started) return device.ready;
+    device.started = true;
+    void *io = memalign(Display::kMiB, Display::kMiB);
+    if (!io) return fail("io_alloc");
+    const int initResult = display.initDevice(io);
+    if (initResult) {
+        free(io);
+        return fail("gcm_init", initResult);
+    }
+    if (!display.fence || !display.context || !display.memory.localAddress)
+        return fail("gcm_config");
+    *display.fence = 0;
+    volatile uint32_t *barrier = gcmGetLabelAddress(targetLabel);
+    if (!barrier) return fail("target_label");
+    *barrier = 0;
+    const int rc = display.configureDisplay();
+    if (rc) return fail(display.error, rc);
+#ifndef NDEBUG
+    const unsigned capacity = unsigned(display.context->end - display.queueStart);
+    auto* marker = std::fopen("/app_home/fifo-4096.txt", "rb");
+    device.frameWords = detail::frameWords(marker, capacity);
+    if (marker && std::fclose(marker) != 0) device.frameWords = detail::normalFrameWords;
+    auto* trial = std::fopen("/app_home/fifo-arena.txt", "rb");
+    const bool requested = debug::requested(trial);
+    if (trial && std::fclose(trial)==0 && requested) {
+        // The older comparison retains precedence if both markers exist.
+        const int result = device.frameWords==detail::normalFrameWords ? startArena(io) : 6;
+        std::printf("BNY_ARENA active=%u result=%d offset=%08x put=%08x get=%08x\n",
+            unsigned(detail::arena::active), result, display.queueOffset,
+            display.control->put, display.control->get);
+        if (result<0) return fail("fifo_switch", result, true);
+    }
+    std::printf("BNY_FIFO reserve=%u capacity=%u\n", device.frameWords,
+        unsigned(display.context->end - display.queueStart));
+    auto* sampler = std::fopen("/app_home/sampler-state.txt", "rb");
+    const bool useSampler = debug::requested(sampler);
+    detail::samplerTrial.enabled = sampler && std::fclose(sampler)==0 && useSampler;
+    std::printf("BNY_SAMPLER trial=%u\n", unsigned(detail::samplerTrial.enabled));
+    std::fflush(stdout);
+#endif
+    device.stream = static_cast<Vertex *>(
+        display.reserveLocal(streamSize * sizeof(Vertex), &device.vertexOffset));
+    if (!device.stream) return fail("stream_alloc");
+    device.biases = static_cast<Bias *>(display.reserveLocal(streamSize * sizeof(Bias), &device.biasOffset));
+    if (!device.biases) return fail("bias_alloc");
+    device.vertex = reinterpret_cast<const rsxVertexProgram *>(clipProgram);
+    uint32_t bytes = 0;
+    rsxVertexProgramGetUCode(device.vertex, &device.vertexCode, &bytes);
+    if (!device.vertexCode || !bytes) return fail("clip_program");
+    device.meshProgram = reinterpret_cast<const rsxVertexProgram *>(meshProgram);
+    rsxVertexProgramGetUCode(device.meshProgram, &device.meshCode, &bytes);
+    if (!device.meshCode || !bytes) return fail("mesh_program");
+    device.lit = reinterpret_cast<const rsxVertexProgram *>(litProgram);
+    rsxVertexProgramGetUCode(device.lit, &device.litCode, &bytes);
+    if (!device.litCode || !bytes || !loadFragment(device.solid, solidProgram) ||
+        !loadFragment(device.modulate, modulateProgram) ||
+        !loadFragment(device.compose, composeProgram) ||
+        !loadFragment(device.sceneSolid, scene_solidProgram) ||
+        !loadFragment(device.sceneModulate, scene_modulateProgram) ||
+        !loadFragment(device.sceneCompose, scene_composeProgram)) return fail("program_load");
+    auto &tone = device.tone;
+    tone.format = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN | GCM_TEXTURE_FORMAT_NRM;
+    tone.width = detail::toneEntries;
+    tone.height = 1;
+    tone.dimension = GCM_TEXTURE_DIMS_2D;
+    tone.mipmap = tone.depth = 1;
+    tone.location = GCM_LOCATION_RSX;
+    tone.pitch = tone.width * 4;
+    tone.remap = 0xaae4;
+    auto *lut = static_cast<uint32_t *>(display.reserveLocal(tone.pitch, &tone.offset));
+    if (!lut) return fail("scene_lut");
+    for (unsigned i=0; i<tone.width; ++i) lut[i]=detail::toneEntry(i);
+    for (unsigned i = 1; i < slots; ++i) device.textures[i].next = i + 1;
+    device.freeHead = 1;
+    device.back = 1;
+    if (!beginFrame()) return false;
+    device.ready = true;
+    return clear({}, 0xff000000, true, true);
+}
+
+int width() { return display.w; }
+int height() { return display.h; }
+int targetWidth() { return device.target ? device.target->info.width : width(); }
+int targetHeight() { return device.target ? device.target->info.height : height(); }
+
+Stats stats()
+{
+    Stats result = device.counters;
+    result.waits += detail::queueStats.wraps;
+    result.waitUs += detail::queueStats.waitUs;
+    result.localBytes = display.used;
+    result.localCapacity = display.memory.localSize;
+    return result;
+}
+
+static void writeTexture(Texture &t, Rect area, const uint8_t *rgba, size_t pitch)
+{
+    for (int y = 0; y < area.h; ++y) {
+        uint32_t *dst = static_cast<uint32_t *>(t.memory) + (area.y+y)*(t.info.pitch/4) + area.x;
+        const uint8_t *src = rgba + size_t(y)*pitch;
+        for (int x = 0; x < area.w; ++x) dst[x] = detail::pack(src + 4*x);
+    }
+}
+
+static uint32_t allocate(int w, int h, const uint8_t *rgba, size_t pitch, bool target)
+{
+    if (!device.ready) return 0;
+    if (!rgba) pitch = w > 0 ? size_t(w)*4 : 0;
+    if (!detail::validRows(w, h, pitch) || (target && (w > 4095 || h > 4095))) {
+        fail("texture_size");
+        return 0;
+    }
+    const auto layout = detail::storage(w, h, target);
+    const uint32_t row = layout.pitch, bytes = layout.bytes;
+    uint32_t offset;
+    void *storage = device.freeHead ? display.reserveLocal(bytes, &offset) : nullptr;
+    if (!storage && device.retiredHead && synchronize(false) && device.freeHead)
+        storage = display.reserveLocal(bytes, &offset);
+    if (!storage) {
+        fail(device.freeHead ? "texture_alloc" : "texture_slots", bytes);
+        return 0;
+    }
+    const uint16_t index = device.freeHead;
+    Texture &t = device.textures[index];
+    device.freeHead = t.next;
+    t.handle = uint32_t(++t.generation) << 16 | index;
+    t.memory = storage;
+    t.lastUse = device.serial;
+    t.depthOffset = target ? offset + layout.depthStart : 0;
+    t.info.format = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN | GCM_TEXTURE_FORMAT_NRM;
+    t.info.width = w;
+    t.info.height = h;
+    t.info.dimension = GCM_TEXTURE_DIMS_2D;
+    t.info.mipmap = t.info.depth = 1;
+    t.info.location = GCM_LOCATION_RSX;
+    t.info.pitch = row;
+    t.info.offset = offset;
+    t.info.remap = 0xaae4; // identity ARGB
+    if (rgba) {
+        writeTexture(t, {0,0,w,h}, rgba, pitch);
+    } else if (target) {
+        memset(storage, 0, layout.depthStart);
+        memset(static_cast<uint8_t *>(storage) + layout.depthStart, 255, row * h);
+    } else {
+        memset(storage, 0, bytes);
+    }
+    device.dirtyTextures = true;
+    Stats &c = device.counters;
+    ++c.uploads;
+    c.textureBytes += bytes;
+    if (c.textureBytes > c.peakTextureBytes) c.peakTextureBytes = c.textureBytes;
+    return t.handle;
+}
+
+uint32_t upload(int w, int h, const uint8_t *rgba, size_t pitch)
+{
+    return allocate(w, h, rgba, pitch, false);
+}
+
+bool update(uint32_t texture, Rect area, const uint8_t *rgba, size_t pitch)
+{
+    if (!device.ready) return false;
+    Texture *t = lookup(texture);
+    if (!t || t->depthOffset || !rgba || !detail::validRows(area.w, area.h, pitch) ||
+        area.x < 0 || area.y < 0 || area.x > int(t->info.width) - area.w ||
+        area.y > int(t->info.height) - area.h) return fail("update_range", texture);
+    if (t->lastUse == device.serial + 1 && !synchronize(false)) return false;
+    writeTexture(*t, area, rgba, pitch);
+    device.dirtyTextures = true;
+    ++device.counters.uploads;
+    return true;
+}
+
+uint32_t createTarget(int w, int h)
+{
+    return allocate(w, h, nullptr, 0, true);
+}
+
+bool bindTarget(uint32_t handle)
+{
+    if (!device.ready) return false;
+    Texture *target = lookup(handle);
+    if (handle && (!target || !target->depthOffset)) return fail("target_handle", handle);
+    if (device.target == target) return true;
+    if (!reserve(128)) return false;
+    device.commands.reset();
+    auto *ctx = display.context;
+    // A pass may consume the previous target, or overwrite a previously
+    // sampled texture. Order both directions on RSX without a CPU round trip.
+    const uint32_t pending = device.serial + 1;
+    if ((device.target && device.target->lastUse == pending) ||
+        (target && target->lastUse == pending)) {
+        rsxSetWriteBackendLabel(ctx, targetLabel, ++device.barrier);
+        rsxSetWaitLabel(ctx, targetLabel, device.barrier);
+    }
+    if (device.target) device.dirtyTextures = true;
+    device.target = target;
+    if (target) {
+        gcmSurface surface = display.surface;
+        surface.width = target->info.width;
+        surface.height = target->info.height;
+        surface.colorOffset[0] = target->info.offset;
+        surface.depthOffset = target->depthOffset;
+        surface.depthPitch = surface.colorPitch[0] = target->info.pitch;
+        rsxSetSurface(ctx, &surface);
+        target->lastUse = pending;
+    } else {
+        display.setTarget(device.back);
+    }
+    for (unsigned i = 0; i < 8; ++i)
+        rsxSetViewportClip(ctx, i, targetWidth(), targetHeight());
+    return true;
+}
+
+void release(uint32_t handle)
+{
+    if (!device.ready || !handle) return;
+    Texture *t = lookup(handle);
+    if (!t) { fail("release_stale", handle); return; }
+    if (t == device.target && !bindTarget(0)) return;
+    t->handle = 0;
+    const uint16_t index = uint16_t(handle);
+    if (t->lastUse == device.serial + 1) {
+        t->next = device.retiredHead;
+        device.retiredHead = index;
+    } else reclaim(index);
+}
+
+bool clear(const State &state, uint32_t argb, bool color, bool depth)
+{
+    if (!device.ready) return false;
+    const Rect clip = detail::layout(state, {0,0,targetWidth(),targetHeight()}, true).clip;
+    const unsigned mask = (color ? clearMask : 0) | (depth && state.depthWrite ? GCM_CLEAR_Z : 0);
+    if (!clip.w || !mask) return true;
+    if (!reserve(16)) return false;
+    auto *ctx = display.context;
+    rsxSetScissor(ctx, clip.x, clip.y, clip.w, clip.h);
+    rsxSetDepthWriteEnable(ctx, state.depthWrite);
+    rsxSetClearColor(ctx, argb);
+    rsxSetClearDepthStencil(ctx, 0xffffff00);
+    device.touched = true;
+    rsxClearSurface(ctx, mask);
+    device.commands.reset();
+    if (!state.scissorEnabled && color && depth) submitCommands(true);
+    if (device.target) device.target->lastUse = device.serial + 1;
+    return true;
+}
+
+bool draw(const State &state, const Vertex *vertices, size_t count)
+{
+    return draw(state, vertices, count, nullptr);
+}
+
+static bool drawBatch(const State &state, const Vertex *vertices, size_t count, const Bias *bias, bool scene)
+{
+    if (!device.ready) return false;
+    if (!count) return true;
+    if (!vertices || count % 3 || count > SIZE_MAX / sizeof(Vertex)) return fail("draw_range");
+    if (!(state.nearDepth >= 0 && state.farDepth >= state.nearDepth && state.farDepth <= 1))
+        return fail("depth_range");
+    const detail::Layout layout = detail::layout(state, {0,0,targetWidth(),targetHeight()}, false);
+    if (!layout.clip.w) return true;
+    Texture *texture = lookup(state.texture);
+    if (bias && !texture) return fail("bias_texture");
+    if (state.texture && !texture) return fail("draw_stale", state.texture);
+    if (texture && texture == device.target) return fail("target_feedback", state.texture);
+    if (!reserveState(256, state, scene)) return false;
+    bindState(state, layout, texture, bias != nullptr, scene);
+    while (count) {
+        if (device.cursor == streamSize && !synchronize(false)) return false;
+        // librsx emits one batch word per 256 vertices plus eleven words.
+        if (!reserve(256)) return false;
+        const unsigned available = streamSize - device.cursor;
+        const unsigned chunk = count < available ? unsigned(count) : available;
+        memcpy(device.stream + device.cursor, vertices, chunk * sizeof(Vertex));
+        if (bias) {
+            memcpy(device.biases + device.cursor, bias, chunk * sizeof(Bias));
+            bias += chunk;
+        }
+        __asm__ volatile("sync" ::: "memory");
+        // A previous draw can fetch the cache line containing the start of
+        // this range before the PPU appends it. Six 40-byte vertices leave
+        // the next quad 16 bytes short of a 256-byte boundary. Invalidate
+        // source data on every append, including after a partial submission.
+        // librsx's draw helper only clears transformed vertices.
+        rsxInvalidateVertexCache(display.context);
+        device.touched = true;
+        rsxDrawVertexArray(display.context, GCM_TYPE_TRIANGLES, device.cursor, chunk);
+        submitCommands();
+        if (texture) texture->lastUse = device.serial + 1;
+        if (device.target) device.target->lastUse = device.serial + 1;
+        device.cursor += chunk;
+        vertices += chunk;
+        count -= chunk;
+        ++device.counters.draws;
+        device.counters.triangles += chunk / 3;
+    }
+    return true;
+}
+
+bool draw(const State &state, const Vertex *vertices, size_t count, const Bias *bias)
+{
+    return drawBatch(state,vertices,count,bias,false);
+}
+
+bool drawScene(const State &state, const Vertex *vertices, size_t count, const Bias *bias)
+{
+    return drawBatch(state,vertices,count,bias,true);
+}
+
+mesh::Stats mesh::stats() { return device.meshStats; }
+
+mesh::Result mesh::draw(const State &state, const Source &source, const Transform &transform, bool scene)
+{
+    if (!device.ready) return Result::Failed;
+    if (!source.count || source.count%3 || source.count>detail::vertices ||
+        !source.pack || !source.data || !(state.nearDepth>=0 && state.farDepth>=state.nearDepth &&
+        state.farDepth<=1)) return Result::Fallback;
+    auto *texture=lookup(state.texture);
+    if ((state.texture && !texture) || (texture && texture==device.target)) return Result::Fallback;
+    const auto layout=gpu::detail::layout(state,{0,0,targetWidth(),targetHeight()},false);
+    if (!layout.clip.w) return Result::Drawn;
+    auto& cache=device.meshCache;
+    auto *ctx=display.context;
+    if (!device.meshStream) {
+        device.meshStream=static_cast<Vertex*>(display.reserveLocal(detail::vertices*sizeof(Vertex),
+                                                                   &device.meshOffset));
+        if (!device.meshStream) return Result::Fallback;
+    }
+    if (cache.resident(source)) {
+        ++device.meshStats.hits;
+    } else {
+        ++device.meshStats.misses;
+        if (!cache.fits(source.count)) {
+            if (!synchronize(false)) return Result::Failed;
+            cache.reset();
+            ++device.meshStats.wraps;
+        }
+        // Pack into cached XDR first. Local memory gets sequential writes only.
+        alignas(128) Vertex staging[192];
+        for (unsigned i=0;i<source.count;) {
+            const unsigned n=source.count-i<192 ? source.count-i : 192;
+            source.pack(source.data,i,n,staging);
+            memcpy(device.meshStream+cache.used+i,staging,n*sizeof(Vertex));
+            i+=n;
+        }
+        cache.insert(source);
+        device.meshStats.uploaded+=source.count*sizeof(Vertex);
+        device.meshStats.used=cache.used*sizeof(Vertex);
+        __asm__ volatile("sync" ::: "memory");
+        if (!reserve(16)) return Result::Failed;
+        rsxInvalidateVertexCache(ctx);
+    }
+    if (!reserveState(512, state, scene)) return Result::Failed;
+    bindState(state,layout,texture,texture!=nullptr,scene,true);
+    rsxLoadVertexProgramParameterBlock(ctx,0,13,&transform.rows[0][0]);
+    unsigned start=cache.find(source).first, remaining=source.count;
+    while (remaining) {
+        if (!reserve(256)) return Result::Failed;
+        const unsigned chunk=remaining<streamSize ? remaining : streamSize;
+        device.touched = true;
+        rsxDrawVertexArray(ctx,GCM_TYPE_TRIANGLES,start,chunk);
+        submitCommands();
+        if (texture) texture->lastUse=device.serial+1;
+        if (device.target) device.target->lastUse=device.serial+1;
+        ++device.counters.draws;
+        device.counters.triangles+=chunk/3;
+        start+=chunk;
+        remaining-=chunk;
+    }
+    return Result::Drawn;
+}
+
+bool readTargetPixels(uint32_t handle, Rect rect, uint8_t *rgba, size_t pitch)
+{
+    if (!device.ready) return false;
+    const Texture *t = lookup(handle);
+    if (handle && (!t || !t->depthOffset)) return fail("read_handle", handle);
+    const int w = t ? t->info.width : width(), h = t ? t->info.height : height();
+    const uint32_t stride = t ? t->info.pitch : display.pitch;
+    const uint32_t offset = t ? t->info.offset : display.color[device.back];
+    if (!rgba || !detail::validRows(rect.w, rect.h, pitch) || rect.x < 0 || rect.y < 0 ||
+        rect.x > w - rect.w || rect.y > h - rect.h) return fail("read_range");
+    if (!synchronize(false)) return false;
+    const uint8_t *base = static_cast<const uint8_t *>(display.memory.localAddress)
+                        + offset;
+    for (int y = 0; y < rect.h; ++y) {
+        const auto *row = reinterpret_cast<const volatile uint32_t *>(base + (y + rect.y)*stride);
+        for (int x = 0; x < rect.w; ++x)
+            detail::unpack(row[x + rect.x], rgba + size_t(y)*pitch + x*4);
+    }
+    return true;
+}
+
+bool readPixels(Rect rect, uint8_t *rgba, size_t pitch)
+{
+    return readTargetPixels(device.target ? device.target->handle : 0, rect, rgba, pitch);
+}
+
+bool overlay(int x, int y, int scale, const char *text, uint32_t argb)
+{
+    if (!device.ready) return false;
+    State state;
+    state.scissorEnabled = true;
+    return detail::textRuns(targetWidth(), targetHeight(), x, y, scale, text, [&](Rect rect) {
+        state.scissor = rect;
+        return clear(state, argb, true, false);
+    });
+}
+
+#ifndef NDEBUG
+bool counter(int x, int y, int scale, unsigned frame, uint32_t argb)
+{
+    char text[24];
+    snprintf(text, sizeof(text), "FRAME %06u", frame);
+    return overlay(x, y, scale, text, argb);
+}
+
+static bool captureCurrent(const char *path)
+{
+    if (!device.ready || !synchronize(false)) return false;
+    // The first quarter of the IO mapping belongs to the default FIFO.
+    // The upper half is unused except during synchronous diagnostic captures.
+    constexpr uint32_t bytes = Display::kMiB / 2;
+    static_assert(Display::kCommands <= Display::kMiB - bytes);
+    static_assert(detail::arena::scratch == Display::kMiB - bytes);
+    if (!display.memory.ioAddress || display.memory.ioSize < Display::kMiB)
+        return fail("capture_mapping");
+    auto *scratch = reinterpret_cast<uint32_t *>(
+        static_cast<uint8_t *>(display.memory.ioAddress) + Display::kMiB - bytes);
+    uint32_t destination = 0;
+    if (gcmAddressToOffset(scratch, &destination) || destination != Display::kMiB - bytes)
+        return fail("capture_offset");
+    const auto *t = device.target;
+    const uint32_t source = t ? t->info.offset : display.color[device.back];
+    const uint32_t pitch = t ? t->info.pitch : display.pitch;
+    const uint32_t row = targetWidth() * 4;
+    const uint64_t begin = sysGetSystemTime();
+    const auto transfer = [&](int y, int count) {
+        if (!reserve(64)) return false;
+        const uint32_t reference = display.control->ref + 1;
+        __asm__ volatile("sync" ::: "memory");
+        // Use the bounded, explicit transfer API. PSL1GHT dd4e8c9's
+        // convenience rsxSetTransferData has an unsigned countdown in
+        // its fallback loop and cannot complete for these pitches.
+        rsxSetTransferDataMode(display.context, GCM_TRANSFER_LOCAL_TO_MAIN);
+        rsxSetTransferDataFormat(display.context, pitch, row, row, count, 1, 1);
+        rsxSetTransferDataOffset(display.context, destination, source + y*pitch);
+        // A reference command idles the transfer engine before reporting
+        // completion. Bound the wait instead of using blocking rsxFinish.
+        rsxSetReferenceCommand(display.context, reference);
+        rsxFlushBuffer(display.context);
+        const uint64_t deadline = sysGetSystemTime() + 1500000;
+        while (display.control->ref != reference) {
+            if (uint64_t(sysGetSystemTime()) >= deadline)
+                return fail("capture_timeout", reference, true);
+            sysUsleep(100);
+        }
+        __asm__ volatile("sync" ::: "memory");
+        return true;
+    };
+    const bool ok = path
+        ? detail::writePpm(path, targetWidth(), targetHeight(), scratch, bytes, transfer)
+        : device.deferred.grab(targetWidth(), targetHeight(), scratch, bytes, transfer);
+    printf("gpu %s=%d size=%dx%d us=%llu\n", path ? "capture" : "capture_deferred",
+           ok, targetWidth(), targetHeight(),
+           (unsigned long long)(sysGetSystemTime() - begin));
+    return ok;
+}
+
+bool capture(const char *path)
+{
+    return path && *path && captureCurrent(path);
+}
+
+bool captureDeferred()
+{
+    return !device.deferred.pending() && captureCurrent(nullptr);
+}
+
+bool saveDeferred(const char *path)
+{
+    if (!device.deferred.pending() || !path || !*path) return false;
+    const uint64_t begin = sysGetSystemTime();
+    const bool ok = device.deferred.save(path);
+    printf("gpu save_deferred=%d us=%llu\n", ok, (unsigned long long)(sysGetSystemTime()-begin));
+    return ok;
+}
+#endif
+
+bool betweenFrames()
+{
+    return device.ready && !device.target && !device.touched;
+}
+
+bool present()
+{
+    if (device.target) return fail("present_offscreen");
+    if (!device.ready || !synchronize(true)) return false;
+    device.back ^= 1;
+    return beginFrame();
+}
+
+void shutdown()
+{
+#ifndef NDEBUG
+    device.deferred.discard();
+    if (device.ready && detail::samplerTrial.enabled) {
+        const auto& s = detail::samplerTrial;
+        std::printf("BNY_SAMPLER descriptors=%llu kept=%llu words=%llu\n",
+            static_cast<unsigned long long>(s.descriptors),
+            static_cast<unsigned long long>(s.kept),
+            static_cast<unsigned long long>(6*s.kept));
+        std::fflush(stdout);
+    }
+#endif
+    if (!device.ready || !synchronize(false)) return;
+    for (unsigned i = 1; i <= slots; ++i) {
+        if (device.textures[i].handle) reclaim(i);
+    }
+    // The GCM mapping and last visible buffer survive until process exit.
+    device.ready = false;
+}
+} // namespace barony::gpu

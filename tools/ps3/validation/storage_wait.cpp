@@ -1,0 +1,218 @@
+// PPU control flow compiled by test_storage_wait.py with real C++ host
+// threads. Virtual microseconds control worker completion deterministically.
+#include "profile.hpp"
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <future>
+#include <thread>
+#include <vector>
+
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+using sys_ppu_thread_t = std::size_t;
+using sys_mem_container_t = unsigned;
+constexpr int THREAD_JOINABLE = 1;
+constexpr int SYSMODULE_SAVEDATA = 0x33;
+constexpr int SYSMODULE_LOADED = 0, SYSMODULE_OK = 0, SYSMODULE_ERR_DUPLICATE = 1;
+const auto foregroundId = std::this_thread::get_id();
+const std::hash<std::thread::id> threadId;
+bool loaded = false;
+bool quit = false, failed = false;
+
+struct Trial {
+    const u64 duration;
+    const bool writing;
+    u64 elapsed = 0;
+    u64 quitAt = 0;
+    std::promise<void> release, stopped;
+    std::thread worker;
+    unsigned callbacks = 0, services = 0, exits = 0, joins = 0, containers = 0;
+    unsigned cells = 0, highlighted = 0, failures = 0, attempts = 0;
+    bool offscreen = false, presentError = false, idError = false, containerError = false;
+    std::vector<u64> presented;
+    Trial(u64 ms, bool save = false) : duration(ms * 1000), writing(save) {}
+};
+Trial* trial;
+
+int sysModuleIsLoaded(int id) { assert(id == SYSMODULE_SAVEDATA); return loaded ? 0 : -1; }
+int sysModuleLoad(int id) { assert(id == SYSMODULE_SAVEDATA); loaded = true; return 0; }
+int sysThreadGetId(sys_ppu_thread_t* id) {
+    *id = threadId(std::this_thread::get_id());
+    return trial && trial->idError ? -1 : 0;
+}
+int sysThreadCreate(sys_ppu_thread_t* id, void(*fn)(void*), void* arg, int, int stack,
+                    int flags, const char*) {
+    assert(flags == THREAD_JOINABLE && stack == 128 * 1024);
+    trial->worker = std::thread([fn, arg] {
+        trial->release.get_future().wait();
+        fn(arg);
+        trial->stopped.set_value();
+    });
+    *id = threadId(trial->worker.get_id());
+    return 0;
+}
+void sysThreadExit(u64 code) {
+    assert(code == 0 && std::this_thread::get_id() != foregroundId);
+    ++trial->exits;
+}
+int sysThreadJoin(sys_ppu_thread_t id, u64* code) {
+    assert(id == threadId(trial->worker.get_id()));
+    trial->worker.join();
+    ++trial->joins;
+    *code = 0;
+    return 0;
+}
+int sysMemContainerCreate(unsigned* container, unsigned bytes) {
+    assert(bytes == 5 * 1024 * 1024 && std::this_thread::get_id() != foregroundId);
+    if (trial->containerError) return -1;
+    *container = 17;
+    ++trial->containers;
+    return 0;
+}
+int sysMemContainerDestroy(unsigned container) {
+    assert(container == 17 && trial->containers == 1);
+    --trial->containers;
+    return 0;
+}
+u64 sysGetSystemTime() { return trial->elapsed; }
+void sysUsleep(unsigned us) {
+    trial->elapsed += us;
+    assert(trial->elapsed <= trial->duration);
+    if (trial->elapsed == trial->duration) {
+        trial->release.set_value();
+        trial->stopped.get_future().wait();
+    }
+}
+void sysUtilCheckCallback() {
+    assert(std::this_thread::get_id() == foregroundId);
+    if (trial->quitAt && trial->elapsed >= trial->quitAt) quit = true;
+    ++trial->callbacks;
+}
+
+namespace barony::storage {
+#define BNY_SAVE_TRACE(...) ((void)0)
+#include "pump.inc"
+struct Request {
+    const bool* payload = trial->writing ? &trial->writing : nullptr;
+    Result result = Result::io;
+    std::atomic<bool> stopped{false};
+    void invoke(unsigned container) {
+        assert(container == 17 && std::this_thread::get_id() != foregroundId);
+        ++trial->services;
+        result = Result::ok;
+    }
+#include "worker.inc"
+};
+}
+
+namespace gpu {
+struct State {
+    struct Rect { int x, y, w, h; };
+    bool scissorEnabled = false;
+    Rect scissor{};
+};
+int width() { return trial->writing ? 1920 : 1280; }
+int height() { return trial->writing ? 1080 : 720; }
+bool betweenFrames() {
+    assert(std::this_thread::get_id() == foregroundId);
+    return !trial->offscreen;
+}
+bool clear(State state, u32 color, bool rgb, bool depth) {
+    assert(rgb && !trial->offscreen);
+    if (!state.scissorEnabled) {
+        assert(depth);
+        trial->cells = trial->highlighted = 0;
+    } else {
+        const auto& r = state.scissor;
+        assert(!depth && r.x >= 0 && r.y >= 0 && r.x + r.w <= width() && r.y + r.h <= height());
+        if (color == 0xfff7c261) {
+            assert(trial->cells == (trial->elapsed / 125000) % 8);
+            ++trial->highlighted;
+        }
+        ++trial->cells;
+    }
+    return true;
+}
+bool overlay(int x, int y, int scale, const char* label, u32) {
+    assert(!std::strcmp(label, trial->writing ? "SAVING PROFILE" : "READING PROFILE"));
+    assert(x > 0 && y > 0 && scale > 0);
+    return true;
+}
+bool present() {
+    assert(trial->cells == 8 && trial->highlighted == 1);
+    trial->presented.push_back(trial->elapsed);
+    return !trial->presentError;
+}
+}
+
+void milestone(const char* name, bool success) {
+    assert(!std::strcmp(name, "profileFrame") && !success);
+    ++trial->failures;
+    failed = true;
+}
+#include "draw.inc"
+
+using namespace barony::storage;
+void execute(Trial& test) {
+    trial = &test;
+    const auto result = Request{}.run();
+    trial = nullptr;
+    assert(result == (test.containerError ? Result::noMemory : Result::ok));
+    assert(test.joins == 1 && test.exits == 1 && !test.containers);
+    assert(test.services == unsigned(!test.containerError));
+    assert(test.elapsed == test.duration);
+}
+void throwingPump(bool) { ++trial->attempts; throw 1; }
+
+int main() {
+    setWaitPump(profileWait);
+    Trial async(750);
+    std::thread background(execute, std::ref(async));
+    background.join();
+    assert(loaded && !async.callbacks && async.presented.empty());
+    // A registration failure must not make every caller a foreground
+    // thread or accidentally retain a previous registration.
+    Trial unknown(500), stillUnknown(500);
+    trial = &unknown;
+    unknown.idError = true;
+    setWaitPump(profileWait);
+    unknown.idError = false;
+    trial = nullptr;
+    std::thread noOwner(execute, std::ref(unknown));
+    noOwner.join();
+    execute(stillUnknown);
+    assert(!unknown.callbacks && unknown.presented.empty());
+    assert(!stillUnknown.callbacks && stillUnknown.presented.empty());
+    setWaitPump(profileWait);
+    Trial quick(249), read(660), save(376, true);
+    execute(quick);
+    execute(read);
+    execute(save);
+    assert(quick.callbacks == 249 && quick.presented.empty());
+    assert(read.callbacks == 660 && read.presented == std::vector<u64>({250000,375000,500000,625000}));
+    assert(save.callbacks == 376 && save.presented == std::vector<u64>({250000,375000}));
+    Trial offscreen(600), badId(600), allocation(100), exit(600), broken(600), throwing(600);
+    offscreen.offscreen = badId.idError = allocation.containerError = broken.presentError = true;
+    execute(offscreen);
+    execute(badId);
+    execute(allocation);
+    exit.quitAt = 350000;
+    execute(exit);
+    assert(quit && exit.presented == std::vector<u64>({250000}) && exit.callbacks == 600);
+    quit = false;
+    assert(offscreen.presented.empty() && offscreen.callbacks == 600);
+    assert(badId.presented.empty() && !badId.callbacks);
+    execute(broken);
+    assert(broken.presented.size() == 1 && broken.failures == 1 && failed);
+    setWaitPump(throwingPump);
+    execute(throwing);
+    assert(throwing.attempts == 1 && throwing.callbacks == 600);
+    setWaitPump(nullptr);
+    Trial detached(500);
+    execute(detached);
+    assert(detached.presented.empty() && detached.callbacks == 500);
+    std::puts("PASS native wait loop, async first request, foreground 250/125 ms, GPU and worker cleanup");
+}

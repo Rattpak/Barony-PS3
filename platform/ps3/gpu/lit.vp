@@ -1,0 +1,6 @@
+!!ARBvp1.0
+MOV result.position, vertex.position;
+MOV result.texcoord[0], vertex.texcoord[0];
+MOV result.color, vertex.color;
+MOV result.texcoord[1], vertex.texcoord[1];
+END

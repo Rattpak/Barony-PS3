@@ -1,0 +1,339 @@
+--- a/SDLnet.c
++++ b/SDLnet.c
+@@ -20,7 +20,8 @@
+   3. This notice may not be removed or altered from any source distribution.
+ */
+ 
+-#include "SDLnetsys.h"
++/* Altered for the Barony PS3 direct LAN transport. */
++#include "barony_sockets.h"
+ #include "SDL_net.h"
+ 
+ #ifdef WITHOUT_SDL
+@@ -115,7 +116,9 @@
+ int  SDLNet_Init(void)
+ {
+     if ( !SDLNet_started ) {
+-#ifdef __USE_W32_SOCKETS
++#ifdef BARONY_PS3
++        /* Deliberately defer netInitialize until opening a socket. */
++#elif defined(__USE_W32_SOCKETS)
+         /* Start up the windows networking */
+         WORD version_wanted = MAKEWORD(1,1);
+         WSADATA wsaData;
+@@ -148,7 +151,9 @@
+         return;
+     }
+     if ( --SDLNet_started == 0 ) {
+-#ifdef __USE_W32_SOCKETS
++#ifdef BARONY_PS3
++        barony_net_quit();
++#elif defined(__USE_W32_SOCKETS)
+         /* Clean up windows networking */
+         if ( WSACleanup() == SOCKET_ERROR ) {
+             if ( WSAGetLastError() == WSAEINPROGRESS ) {
+@@ -173,6 +178,17 @@
+ {
+     int retval = 0;
+ 
++#ifdef BARONY_PS3
++    if (host == NULL) {
++        address->host = INADDR_ANY;
++    } else if (strcmp(host, BARONY_PEER_TEXT) == 0) {
++        address->host = BARONY_PEER_IP;
++    } else {
++        address->host = INADDR_NONE;
++        SDLNet_SetError("Direct LAN requires " BARONY_PEER_TEXT);
++        retval = -1;
++    }
++#else
+     /* Perform the actual host resolution */
+     if ( host == NULL ) {
+         address->host = INADDR_ANY;
+@@ -189,6 +205,7 @@
+             }
+         }
+     }
++#endif
+     address->port = SDLNet_Read16(&port);
+ 
+     /* Return the status */
+@@ -206,6 +223,9 @@
+  */
+ const char *SDLNet_ResolveIP(const IPaddress *ip)
+ {
++#ifdef BARONY_PS3
++    return ip->host == BARONY_PEER_IP ? BARONY_PEER_TEXT : NULL;
++#else
+     struct hostent *hp;
+     struct in_addr in;
+ 
+@@ -216,6 +236,7 @@
+ 
+     in.s_addr = ip->host;
+     return inet_ntoa(in);
++#endif
+ }
+ 
+ int SDLNet_GetLocalAddresses(IPaddress *addresses, int maxcount)
+--- a/SDLnetTCP.c
++++ b/SDLnetTCP.c
+@@ -19,7 +19,8 @@
+   3. This notice may not be removed or altered from any source distribution.
+ */
+ 
+-#include "SDLnetsys.h"
++/* Altered for the Barony PS3 direct LAN transport. */
++#include "barony_sockets.h"
+ #include "SDL_net.h"
+ 
+ /* The network API for TCP sockets */
+@@ -53,8 +54,14 @@
+         goto error_return;
+     }
+ 
++    sock->channel = INVALID_SOCKET;
++    if (ip->host != INADDR_ANY && ip->host != BARONY_PEER_IP) {
++        SDLNet_SetError("Direct LAN requires " BARONY_PEER_TEXT);
++        goto error_return;
++    }
++
+     /* Open the socket */
+-    sock->channel = socket(AF_INET, SOCK_STREAM, 0);
++    sock->channel = barony_socket(SOCK_STREAM);
+     if ( sock->channel == INVALID_SOCKET ) {
+         SDLNet_SetError("Couldn't create socket");
+         goto error_return;
+@@ -65,10 +72,15 @@
+ 
+     /* #########  Connecting to remote */
+         SDL_memset(&sock_addr, 0, sizeof(sock_addr));
++        sock_addr.sin_len = sizeof(sock_addr);
+         sock_addr.sin_family = AF_INET;
+         sock_addr.sin_addr.s_addr = ip->host;
+         sock_addr.sin_port = ip->port;
+ 
++        if (barony_bind_client(sock->channel) < 0) {
++            SDLNet_SetError("Cannot bind to dedicated interface");
++            goto error_return;
++        }
+         /* Connect to the remote host */
+         if ( connect(sock->channel, (struct sockaddr *)&sock_addr,
+                 sizeof(sock_addr)) == SOCKET_ERROR ) {
+@@ -80,8 +92,9 @@
+ 
+     /* ##########  Binding locally */
+         SDL_memset(&sock_addr, 0, sizeof(sock_addr));
++        sock_addr.sin_len = sizeof(sock_addr);
+         sock_addr.sin_family = AF_INET;
+-        sock_addr.sin_addr.s_addr = INADDR_ANY;
++        sock_addr.sin_addr.s_addr = BARONY_LOCAL_IP;
+         sock_addr.sin_port = ip->port;
+ 
+ /*
+@@ -108,7 +121,12 @@
+         }
+ 
+         /* Set the socket to non-blocking mode for accept() */
+-#if defined(__BEOS__) && defined(SO_NONBLOCK)
++#if defined(BARONY_PS3)
++        if (barony_nonblocking(sock->channel, 1) < 0) {
++            SDLNet_SetError("Cannot make listener nonblocking");
++            goto error_return;
++        }
++#elif defined(__BEOS__) && defined(SO_NONBLOCK)
+         /* On BeOS r5 there is O_NONBLOCK but it's for files only */
+         {
+             long b = 1;
+@@ -140,7 +158,7 @@
+     { int yes = 1;
+     setsockopt(sock->channel, IPPROTO_TCP, TCP_NODELAY, (char*)&yes, sizeof(yes));
+     }
+-#else
++#elif !defined(BARONY_PS3)
+ #warning Building without TCP_NODELAY
+ #endif /* TCP_NODELAY */
+ 
+@@ -181,13 +199,18 @@
+ 
+     /* Accept a new TCP connection on a server socket */
+     sock_alen = sizeof(sock_addr);
+-    sock->channel = accept(server->channel, (struct sockaddr *)&sock_addr,
++    sock->channel = barony_accept(server->channel, (struct sockaddr *)&sock_addr,
+                                 &sock_alen);
+     if ( sock->channel == INVALID_SOCKET ) {
+         SDLNet_SetError("accept() failed");
+         goto error_return;
+     }
+-#ifdef WIN32
++#ifdef BARONY_PS3
++    if (barony_nonblocking(sock->channel, 0) < 0) {
++        SDLNet_SetError("Cannot set accepted socket to blocking mode");
++        goto error_return;
++    }
++#elif defined(WIN32)
+     {
+         /* passing a zero value, socket mode set to block on */
+         unsigned long mode = 0;
+--- a/SDLnetUDP.c
++++ b/SDLnetUDP.c
+@@ -19,10 +19,11 @@
+   3. This notice may not be removed or altered from any source distribution.
+ */
+ 
+-#include "SDLnetsys.h"
++/* Altered for the Barony PS3 direct LAN transport. */
++#include "barony_sockets.h"
+ #include "SDL_net.h"
+ 
+-#if defined(__WIN32__) || defined(__OS2__)
++#if defined(__WIN32__) || defined(__OS2__) || defined(BARONY_PS3)
+ #define srandom srand
+ #define random  rand
+ #endif
+@@ -152,7 +153,7 @@
+     SDL_memset(&sock_addr, 0, sizeof(sock_addr));
+ 
+     /* Open the socket */
+-    sock->channel = socket(AF_INET, SOCK_DGRAM, 0);
++    sock->channel = barony_socket(SOCK_DGRAM);
+     if ( sock->channel == INVALID_SOCKET )
+     {
+         SDLNet_SetError("Couldn't create socket");
+@@ -161,7 +162,8 @@
+ 
+     /* Bind locally, if appropriate */
+     sock_addr.sin_family = AF_INET;
+-    sock_addr.sin_addr.s_addr = INADDR_ANY;
++    sock_addr.sin_len = sizeof(sock_addr);
++    sock_addr.sin_addr.s_addr = BARONY_LOCAL_IP;
+     sock_addr.sin_port = SDLNet_Read16(&port);
+ 
+     /* Bind the socket for listening */
+@@ -181,14 +183,17 @@
+     /* Fill in the channel host address */
+     sock->address.host = sock_addr.sin_addr.s_addr;
+     sock->address.port = sock_addr.sin_port;
+-
+-#ifdef SO_BROADCAST
++#ifndef NDEBUG
++    barony_udp_bound(sock->channel, sock_addr.sin_port);
++#endif
++
++#if defined(SO_BROADCAST) && !defined(BARONY_PS3)
+     /* Allow LAN broadcasts with the socket */
+     { int yes = 1;
+         setsockopt(sock->channel, SOL_SOCKET, SO_BROADCAST, (char*)&yes, sizeof(yes));
+     }
+ #endif
+-#ifdef IP_ADD_MEMBERSHIP
++#if defined(IP_ADD_MEMBERSHIP) && !defined(BARONY_PS3)
+     /* Receive LAN multicast packets on 224.0.0.1
+        This automatically works on Mac OS X, Linux and BSD, but needs
+        this code on Windows.
+@@ -334,6 +339,8 @@
+         return(0);
+     }
+ 
++    SDL_memset(&sock_addr, 0, sizeof(sock_addr));
++    sock_addr.sin_len = sizeof(sock_addr);
+     /* Set up the variables to send packets */
+     sock_len = sizeof(sock_addr);
+ 
+@@ -356,7 +363,7 @@
+             sock_addr.sin_addr.s_addr = packets[i]->address.host;
+             sock_addr.sin_port = packets[i]->address.port;
+             sock_addr.sin_family = AF_INET;
+-            status = sendto(sock->channel,
++            status = barony_sendto(sock->channel,
+                     packets[i]->data, packets[i]->len, 0,
+                     (struct sockaddr *)&sock_addr,sock_len);
+             if ( status >= 0 )
+@@ -379,7 +386,7 @@
+                 sock_addr.sin_addr.s_addr = binding->address[j].host;
+                 sock_addr.sin_port = binding->address[j].port;
+                 sock_addr.sin_family = AF_INET;
+-                status = sendto(sock->channel,
++                status = barony_sendto(sock->channel,
+                         packets[i]->data, packets[i]->len, 0,
+                         (struct sockaddr *)&sock_addr,sock_len);
+                 if ( status >= 0 )
+@@ -401,32 +408,6 @@
+     return(SDLNet_UDP_SendV(sock, &packet, 1));
+ }
+ 
+-/* Returns true if a socket is has data available for reading right now */
+-static int SocketReady(SOCKET sock)
+-{
+-    int retval = 0;
+-    struct timeval tv;
+-    fd_set mask;
+-
+-    /* Check the file descriptors for available data */
+-    do {
+-        SDLNet_SetLastError(0);
+-
+-        /* Set up the mask of file descriptors */
+-        FD_ZERO(&mask);
+-        FD_SET(sock, &mask);
+-
+-        /* Set up the timeout */
+-        tv.tv_sec = 0;
+-        tv.tv_usec = 0;
+-
+-        /* Look! */
+-        retval = select(sock+1, &mask, NULL, NULL, &tv);
+-    } while ( SDLNet_GetLastError() == EINTR );
+-
+-    return(retval == 1);
+-}
+-
+ /* Receive a vector of pending packets from the UDP socket.
+    The returned packets contain the source address and the channel they arrived
+    on.  If they did not arrive on a bound channel, the the channel will be set
+@@ -438,7 +419,6 @@
+ {
+     int numrecv, i, j;
+     struct UDP_channel *binding;
+-    socklen_t sock_len;
+     struct sockaddr_in sock_addr;
+ 
+     if ( sock == NULL ) {
+@@ -446,17 +426,15 @@
+     }
+ 
+     numrecv = 0;
+-    while ( packets[numrecv] && SocketReady(sock->channel) )
++    while ( packets[numrecv] )
+     {
+-        UDPpacket *packet;
+-
+-        packet = packets[numrecv];
+-
+-        sock_len = sizeof(sock_addr);
+-        packet->status = recvfrom(sock->channel,
+-                packet->data, packet->maxlen, 0,
+-                (struct sockaddr *)&sock_addr,
+-                        &sock_len);
++        UDPpacket *packet = packets[numrecv];
++        const ssize_t received = barony_receive_udp(sock->channel, packet->data,
++                                                    packet->maxlen, &sock_addr);
++        if (received < 0) {
++            break;
++        }
++        packet->status = (int)received;
+         if ( packet->status >= 0 ) {
+             packet->len = packet->status;
+             packet->address.host = sock_addr.sin_addr.s_addr;
+--- a/SDLnetselect.c
++++ b/SDLnetselect.c
+@@ -19,7 +19,8 @@
+   3. This notice may not be removed or altered from any source distribution.
+ */
+ 
+-#include "SDLnetsys.h"
++/* Altered for the Barony PS3 direct LAN transport. */
++#include "barony_sockets.h"
+ #include "SDL_net.h"
+ 
+ /* The select() API for network sockets */

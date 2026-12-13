@@ -1,0 +1,17 @@
+{
+  "name": "barony-host",
+  "version-string": "5.0.2",
+  "builtin-baseline": "7f636cf630a15cbbf8275844f78e50d40baefb03",
+  "dependencies": [
+    "dirent",
+    "glew",
+    "libpng",
+    "physfs",
+    "rapidjson",
+    "sdl2",
+    { "name": "sdl2-image", "features": [ "libjpeg-turbo", "libwebp" ] },
+    "sdl2-net",
+    "sdl2-ttf",
+    "zlib"
+  ]
+}

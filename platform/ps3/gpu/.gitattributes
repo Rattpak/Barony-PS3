@@ -1,0 +1,3 @@
+*.sh text eol=lf
+*.vp text eol=lf
+*.fp text eol=lf

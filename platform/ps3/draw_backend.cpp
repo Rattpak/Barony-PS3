@@ -1,0 +1,569 @@
+#include "draw_backend.hpp"
+#include "render.hpp"
+#include "voxel_draw.hpp"
+#include "tiles/atlas.hpp"
+#include "src/engine/voxel_mesh.hpp"
+#ifdef BARONY_PS3_DEBUG_PROFILE
+#include "game.hpp"
+#include "gpu/commands.hpp"
+#include "world_corners.hpp"
+#include <cstdio>
+#ifdef __PPU__
+#include "debug_marker.hpp"
+#include <sys/systime.h>
+#else
+#include <chrono>
+#endif
+#endif
+
+namespace barony::render {
+namespace {
+using Vec=std::array<float,4>;
+struct Vertex : gpu::Vertex { gpu::Bias bias{}; };
+picking::Sample* pick=nullptr;
+#ifdef BARONY_PS3_DEBUG_PROFILE
+struct PassCost { unsigned calls,vertices,us; };
+struct QueryCost {
+    PassCost before;
+    uint64_t start;
+    unsigned rejected;
+} query{};
+struct FrameCost {
+    PassCost world,voxel,sprite,ui,selection;
+    unsigned peakModel,peakVertices,camera[3],peakLight,factor;
+} cost{};
+uint64_t timeUs() {
+#ifdef __PPU__
+    return sysGetSystemTime();
+#else
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
+struct DrawCost {
+    PassCost& pass;
+    unsigned count;
+    uint64_t start;
+    DrawCost(Pipeline k,unsigned n)
+        :pass(pick ? cost.selection : k==Pipeline::World ? cost.world :
+              k==Pipeline::Voxel ? cost.voxel : k==Pipeline::Sprite ? cost.sprite : cost.ui),
+         count(n),start(timeUs()){}
+    ~DrawCost() {
+        pass.us+=unsigned(timeUs()-start);
+        ++pass.calls;
+        pass.vertices+=count;
+        if(&pass==&cost.voxel && count>cost.peakVertices && voxels::isModelVao(ctx.array)) {
+            cost.peakVertices=count;
+            cost.peakModel=ctx.array & 0xffffffu;
+        }
+    }
+};
+#endif
+
+Vec mul(const Values& m,const Vec& v) {
+    Vec out;
+    for(int i=0;i<4;i++) out[i]=m[i]*v[0]+m[4+i]*v[1]+m[8+i]*v[2]+m[12+i]*v[3];
+    return out;
+}
+Vec value(const Values& a){return {a[0],a[1],a[2],a[3]};}
+
+// Keep only object-space bounds across queries. Camera, transforms, depth,
+// dither, and entity identity are always evaluated for the current query.
+struct PickBox {
+    Vec low,high;
+    void transform(const Values& m) {
+        Vec lo,hi;
+        // Bound each matrix multiply in the same order as mul(). A rotated
+        // box can grow at each step, but a covered point cannot escape it.
+        for(unsigned row=0;row<4;++row) {
+            float a=0,b=0;
+            for(unsigned col=0;col<4;++col) {
+                const float c=m[4*col+row];
+                a+=c*(c<0?high[col]:low[col]);
+                b+=c*(c<0?low[col]:high[col]);
+            }
+            lo[row]=a; hi[row]=b;
+        }
+        low=lo; high=hi;
+    }
+    static picking::Vertex clip(const Vec& v) { return {v[0],v[1],v[2],v[3]}; }
+};
+PickBox bounds(voxels::View model) {
+    struct Entry {
+        unsigned vao,revision;
+        int16_t lo[3],hi[3];
+    };
+    static Entry cache[512]{};
+    auto& e=cache[ctx.array%512];
+    const auto revision=voxels::store.revision();
+    if(e.vao!=ctx.array || e.revision!=revision) {
+        e.vao=ctx.array;
+        e.revision=revision;
+        for(unsigned j=0;j<3;++j) e.lo[j]=e.hi[j]=model.data[0].a[j];
+        for(unsigned i=0;i<model.count;++i) {
+            const auto& q=model.data[i];
+            for(unsigned j=0;j<3;++j) {
+                e.lo[j]=std::min(e.lo[j],std::min(q.a[j],q.b[j]));
+                e.hi[j]=std::max(e.hi[j],std::max(q.a[j],q.b[j]));
+            }
+        }
+    }
+    auto unpack=[](const int16_t *p)->Vec{return {.5f*p[0],.5f*p[1],.5f*p[2],1};};
+    return {unpack(e.lo),unpack(e.hi)};
+}
+
+struct Stream {
+    const unsigned char* bytes=nullptr;
+    unsigned n=0;
+    Vec get(unsigned i,Vec v={0,0,0,1})const{
+        if(n) std::memcpy(v.data(),bytes+i*n*sizeof(float),n*sizeof(float));
+        return v;
+    }
+};
+struct Source {
+    voxels::View model{};
+    Stream pos,uv,rgb;
+    bool init(const Program& p,unsigned limit) {
+        if(voxels::isModelVao(ctx.array)) {
+            model=voxels::lookup(ctx.array);
+            return p.kind==Pipeline::Voxel && limit<=model.vertexCount();
+        }
+        const auto it=ctx.arrays.find(ctx.array);
+        if(it==ctx.arrays.end()) return false;
+        Stream* streams[]={&pos,&uv,&rgb};
+        for(int i=0;i<3;++i){
+            int loc=p.attributes[i];
+            if(loc<0) continue;
+            const auto& attr=it->second.attrib[loc];
+            if(!attr.enabled) continue;
+            const auto buf=ctx.buffers.find(attr.buffer);
+            if(buf==ctx.buffers.end()||!attr.components||
+               limit>buf->second.size()/(sizeof(float)*attr.components)) return false;
+            *streams[i]={buf->second.data(),unsigned(attr.components)};
+        }
+        return pos.n>0;
+    }
+};
+
+Vec lighting(const Texture* t,const Vec& world,const Values& dims){
+    if(!t||t->light.empty()||!dims[0]||!dims[1]) return {};
+    const float x=std::clamp(world[0]*t->w/(32.f*dims[0])-.5f,0.f,float(t->w-1));
+    const float y=std::clamp(world[2]*t->h/(32.f*dims[1])-.5f,0.f,float(t->h-1));
+    int x0=int(x),y0=int(y),x1=std::min(x0+1,t->w-1),y1=std::min(y0+1,t->h-1);
+    const float a=x-x0,b=y-y0;
+    const float* top=t->light.data()+y0*t->w*4;
+    const float* bottom=t->light.data()+y1*t->w*4;
+    Vec v;
+    for(int i=0;i<4;++i) v[i]=
+        (1-b)*((1-a)*top[x0*4+i]+a*top[x1*4+i])+b*((1-a)*bottom[x0*4+i]+a*bottom[x1*4+i]);
+    return v;
+}
+unsigned ditherLevel(const Program& p) {
+    if(!p.dithered) return 10;
+    float amount=p.u[Dither][0];
+    if(!(amount>0)) return 0;
+    unsigned level=1;
+    for(float threshold=1.f/16;level<10 && threshold<amount;threshold*=2) ++level;
+    return level;
+}
+struct Batch {
+    const Program& p;
+    const Values* u;
+    Source source;
+    State state;
+    Texture *texture=nullptr,*light=nullptr;
+    picking::Draw id{picking::Role::Skip};
+    picking::AlphaMask mask{};
+    gpu::Vertex vertices[384];
+    gpu::Bias biases[384];
+    size_t count=0;
+    bool ok=true, compose=false, scene=false;
+    explicit Batch(const Program& prog):p(prog),u(prog.u),state(currentState()){}
+    bool setup(unsigned limit) {
+        if(!source.init(p,limit)) return false;
+        const auto kind=p.kind;
+        const bool sprite=kind==Pipeline::Sprite;
+        if(kind==Pipeline::World || kind==Pipeline::Image || kind==Pipeline::Frame ||
+           kind==Pipeline::Sky || sprite) {
+            const int unit=int(u[kind==Pipeline::World?Textures:Tex][0]);
+            if(unit<0||unit>=8) return false;
+            texture=findTexture(ctx.units[unit]);
+            if(!texture || !texture->w || texture->depth) return false;
+            if(!pick) {
+                if(!syncTexture(*texture)) return false;
+                state.texture=texture->device;
+                state.linear=texture->linear;
+                state.repeat=texture->repeat;
+                state.alphaTest=sprite;
+                compose=(sprite || kind==Pipeline::World) &&
+                    ((u[FogDistance][0]>0 && u[FogColor][3]!=0) ||
+                     u[Add][0]!=0 || u[Add][1]!=0 || u[Add][2]!=0 || u[Add][3]!=0);
+                // Subimages can now write directly to a fenced GPU allocation.
+                if(!texture->rgba.empty() && (sprite || kind==Pipeline::Image ||
+                   kind==Pipeline::World || kind==Pipeline::Sky)) Bytes{}.swap(texture->rgba);
+            }
+        }
+        if(pick) {
+            if(kind==Pipeline::Occluder) id.role=picking::Role::Occluder;
+            else if(kind==Pipeline::Voxel || sprite) {
+                id.role=picking::Role::Entity;
+                for(unsigned i=0;i<4;++i) id.uid|=channel(u[Add][i])<<(8*i);
+                if(sprite && !texture->rgba.empty()){
+                    // Before the first upload read the source directly.
+                    mask={texture->rgba.data()+3,texture->rgba.size()-3,size_t(texture->w)*4,4,
+                          unsigned(texture->w),unsigned(texture->h)};
+                    id.coverage=&mask;
+                } else if(sprite && !texture->alpha.empty()){
+                    mask={texture->alpha.data(),texture->alpha.size(),texture->alphaPitch(),1,
+                          unsigned(texture->w),unsigned(texture->h),true};
+                    id.coverage=&mask;
+                }
+                id.dither=ditherLevel(p);
+            }
+            id.depthWrite=state.depthWrite; id.cullBack=state.cullBack; id.farDepth=state.farDepth;
+            return true;
+        } else if(p.dithered) state.blend=true;
+        int slot=int(u[Lightmap][0]);
+        if(slot>=0 && slot<8 && !p.bright) light=findTexture(ctx.units[slot]);
+#ifndef BARONY_PS3_LINEAR_SCENE
+        scene=!pick && (kind==Pipeline::World || kind==Pipeline::Voxel || sprite)
+            && light && !light->light.empty() && u[MapDims][0]>0 && u[MapDims][1]>0;
+#endif
+        return true;
+    }
+    void pickModel(unsigned first,unsigned end) const {
+        auto box=bounds(source.model);
+        box.transform(u[Model]);
+        box.transform(u[View]);
+        box.transform(u[Proj]);
+        if(!pick->mayCover(PickBox::clip(box.low),PickBox::clip(box.high))) {
+#ifdef BARONY_PS3_DEBUG_PROFILE
+            query.rejected+=end-first;
+#endif
+            return;
+        }
+        auto position=[&](unsigned i) {
+            const auto v=source.model.vertex(i);
+            return PickBox::clip(mul(u[Proj],mul(u[View],mul(u[Model],{v.x,v.y,v.z,1}))));
+        };
+        // Packed faces expand as [0,2,3,0,1,2]. Reuse the two diagonal
+        // vertices without changing either triangle's original winding.
+        for(unsigned i=first;i<end;i+=6) {
+            const auto a=position(i),b=position(i+1),c=position(i+2),d=position(i+4);
+            if(state.frontCW) {
+                pick->submit(id,a,c,b);
+                pick->submit(id,a,b,d);
+            } else {
+                pick->submit(id,a,b,c);
+                pick->submit(id,a,d,b);
+            }
+        }
+    }
+    Vertex convert(unsigned i) const {
+        Vec pos,uv={},rgb={1,1,1,1},offset{};
+        if(source.model.data) {
+            auto v=source.model.vertex(i);
+            pos={v.x,v.y,v.z,1};
+            rgb={v.r,v.g,v.b,1};
+        } else {
+            pos=source.pos.get(i);
+            uv=source.uv.get(i);
+            rgb=source.rgb.get(i,rgb);
+        }
+        auto kind=p.kind;
+        Vec clip;
+        if(kind==Pipeline::Frame){
+            clip=pos;
+            rgb=value(u[Brightness]);
+        } else if(kind==Pipeline::Line) {
+            clip=mul(u[Proj],mul(u[i?Matrix1:Matrix0],pos));
+            rgb=value(u[Color]);
+        } else if(kind==Pipeline::Image || kind==Pipeline::Minimap) {
+            clip=mul(u[Proj],mul(u[View],pos));
+            rgb=value(u[Color]);
+            if(kind==Pipeline::Image) uv=mul(u[Section],uv);
+        } else if(kind==Pipeline::Sky) {
+            pos[3]=0;
+            auto view=mul(u[View],pos);
+            view[3]=1;
+            clip=mul(u[Proj],view);
+            const float shift=u[Scroll][rgb[3]>.75f?0:1];
+            uv[0]+=shift; uv[1]+=shift;
+            for(unsigned j=0;j<4;j++) rgb[j]*=u[Factor][j];
+        } else {
+            const bool world=kind==Pipeline::World || kind==Pipeline::Occluder;
+            if(!world) pos=mul(u[Model],pos);
+            clip=mul(u[Proj],mul(u[View],pos));
+            if(!pick) {
+                if(world) ps3::tiles::resolve(uv[0],uv[1]);
+                if(kind==Pipeline::Voxel) {
+                    rgb[3]=0;
+                    rgb=mul(u[Remap],rgb);
+                    rgb[3]=1;
+                }
+                auto lm=lighting(light,pos,u[MapDims]);
+                for(int j=0;j<4;++j) rgb[j]*=u[Factor][j]*(lm[j]+u[Light][j]);
+                if(compose) offset=value(u[Add]);
+                else for(int j=0;j<4;++j) rgb[j]+=u[Add][j];
+                if(u[FogDistance][0]>0) {
+                    float dist=0;
+                    for(int j=0;j<3;j++) { float d=pos[j]-u[Camera][j]; dist+=d*d; }
+                    const float f=std::min(1.f,std::sqrt(dist)/u[FogDistance][0])*u[FogColor][3];
+                    for(int j=0;j<3;j++) {
+                        // Keep the fog and additive terms outside the texel
+                        // multiplication. Fog never changes output alpha.
+                        if(compose) {
+                            rgb[j]*=1-f;
+                            offset[j]+=f*(u[FogColor][j]-offset[j]);
+                        } else rgb[j]+=f*(u[FogColor][j]-rgb[j]);
+                    }
+                }
+                if(p.dithered){
+                    const float opacity=models::opacity(p);
+                    rgb[3]*=opacity;
+                    offset[3]*=opacity;
+                }
+            }
+        }
+        if(texture && texture->target) uv[1]=1-uv[1];
+        return {{clip[0],clip[1],clip[2],clip[3],uv[0],uv[1],rgb[0],rgb[1],rgb[2],rgb[3]},
+                {offset[0],offset[1],offset[2],offset[3]}};
+    }
+#ifdef BARONY_PS3_DEBUG_PROFILE
+    void world(unsigned first,unsigned end) {
+        // Adjacent tile faces share positions and lighting, often with
+        // different UVs. Only reuse results from this draw's immutable
+        // streams and uniforms. A collision must match both byte strings.
+        unsigned prior[corners::slots]{};
+        Vertex saved[corners::slots];
+        auto point=[&](unsigned i) -> Vertex {
+            constexpr size_t stride=3*sizeof(float);
+            const auto* position=source.pos.bytes+i*stride;
+            const auto* color=source.rgb.bytes+i*stride;
+            uint32_t xyz[3];
+            std::memcpy(xyz,position,sizeof(xyz));
+            const uint32_t hash=xyz[0]*0x45d9f3bu+xyz[1]*0x119de1f3u+xyz[2]*0x3449f5u;
+            const unsigned slot=hash>>(32-corners::bits);
+            if(prior[slot]) {
+                const auto offset=(prior[slot]-1)*stride;
+                if(!std::memcmp(position,source.pos.bytes+offset,stride) &&
+                   !std::memcmp(color,source.rgb.bytes+offset,stride)) {
+#ifndef __PPU__
+                    ++corners::hits;
+#endif
+                    auto v=saved[slot];
+                    float uv[2];
+                    std::memcpy(uv,source.uv.bytes+i*sizeof(uv),sizeof(uv));
+                    ps3::tiles::resolve(uv[0],uv[1]);
+                    v.u=uv[0]; v.v=texture && texture->target ? 1-uv[1] : uv[1];
+                    return v;
+                }
+            }
+            prior[slot]=i+1;
+            return saved[slot]=convert(i);
+        };
+        for(unsigned i=first;i+2<end && ok;i+=3)
+            triangle(point(i),point(i+1),point(i+2));
+    }
+#endif
+    void flush(){
+        if(count && ok) {
+            const auto* bias=compose ? biases : nullptr;
+            ok=scene ? gpu::drawScene(state,vertices,count,bias) : gpu::draw(state,vertices,count,bias);
+        }
+        count=0;
+    }
+    static picking::Vertex toPick(const Vertex& v){return {v.x,v.y,v.z,v.w,v.u,v.v};}
+    void triangle(const Vertex& a,const Vertex& b,const Vertex& c) {
+        if(pick) {
+            if(state.frontCW) pick->submit(id,toPick(a),toPick(c),toPick(b));
+            else pick->submit(id,toPick(a),toPick(b),toPick(c));
+            return;
+        }
+        if(compose) {
+            biases[count]=a.bias;
+            biases[count+1]=b.bias;
+            biases[count+2]=c.bias;
+        }
+        vertices[count++]=a; vertices[count++]=b; vertices[count++]=c;
+        if(count==384) flush();
+    }
+    void line(Vertex a,Vertex b) {
+        if(a.w<=0||b.w<=0||!state.viewport.w||!state.viewport.h) return;
+        float dx=(b.x/b.w-a.x/a.w)*state.viewport.w;
+        float dy=(b.y/b.w-a.y/a.w)*state.viewport.h;
+        float len=std::sqrt(dx*dx+dy*dy);
+        if(!(len>0)) return;
+        float nx=-dy/(len*state.viewport.w), ny=dx/(len*state.viewport.h);
+        auto shift=[&](Vertex v,float k){v.x+=nx*v.w*k;v.y+=ny*v.w*k;return v;};
+        state.cullBack=false;
+        auto a0=shift(a,-1),a1=shift(a,1),b0=shift(b,-1),b1=shift(b,1);
+        triangle(a0,a1,b0); triangle(b0,a1,b1);
+        if(ctx.smoothLines) {
+            state.blend=true;
+            for(float sign:{-1.f,1.f}) {
+                auto x=shift(a,sign),y=shift(b,sign),z=shift(a,sign*2),w=shift(b,sign*2);
+                z.a=w.a=0;
+                triangle(x,y,z); triangle(z,y,w);
+            }
+        }
+    }
+    void arc(unsigned i) {
+        auto center=source.pos.get(i);
+        auto vertex=[&](float x,float y,Uniform col) {
+            auto v=mul(u[Proj],mul(u[View],{x,-y,0,1}));
+            auto& c=u[col];
+            return Vertex{{v[0],v[1],v[2],v[3],0,0,c[0],c[1],c[2],c[3]},{}};
+        };
+        float lo=u[Angle1][0], hi=u[Angle2][0];
+        auto outer=[&](float a){
+            float t=(a-lo)/(hi-lo),r=u[Radius1][0]*(1-t)+u[Radius2][0]*t;
+            a*=.01745329252f;
+            return vertex(center[0]+r*std::cos(a),center[1]+r*std::sin(a),Outer);
+        };
+        const auto c=vertex(center[0],center[1],Inner);
+        for(float a=hi;a>lo && a>hi-720.f;a-=2.f) triangle(c,outer(a),outer(a-2));
+    }
+};
+}
+void setPickSample(picking::Sample* sample){
+    pick=sample;
+#ifdef BARONY_PS3_DEBUG_PROFILE
+    if(sample) query={cost.selection,timeUs(),0};
+#endif
+}
+bool pickingActive(){return pick!=nullptr;}
+#ifdef BARONY_PS3_DEBUG_PROFILE
+void profilePick(unsigned tick,const picking::Rect& camera) {
+    static unsigned index=0,lines=0,lastUID=0;
+    if(!pick || lines>=128) return;
+    const unsigned elapsed=unsigned(timeUs()-query.start);
+    const auto pixel=pick->location();
+    const unsigned uid=pick->uid();
+    ++index;
+    // Retain target changes and occasional steady-state samples. Repeated
+    // highlight polls must not flood TTY or consume the action trace.
+    if(index>8 && index%64 && uid==lastUID && pick->error()==picking::Error::None) return;
+    char line[256];
+    const int n=std::snprintf(line,sizeof(line),
+        "BNY_PICK n=%u t=%u view=%d,%d,%d,%d at=%d,%d uid=%u error=%u us=%u "
+        "calls=%u vertices=%u rejected=%u\n",
+        index,tick,camera.x,camera.y,camera.width,camera.height,pixel.x,pixel.y,
+        uid,unsigned(pick->error()),elapsed,cost.selection.calls-query.before.calls,
+        cost.selection.vertices-query.before.vertices,query.rejected);
+    if(n>0 && n<int(sizeof(line))) platform::log(line);
+    lastUID=uid;
+    ++lines;
+}
+void profileLight(const float* pixels,int w,int h,int x,int y,float factor) {
+    if(!pixels || w<1 || h<1) return;
+    const int offset=4*(std::clamp(x,0,w-1)+w*std::clamp(y,0,h-1));
+    auto milli=[](float v){return unsigned(std::clamp(v,0.f,1000.f)*1000+.5f);};
+    for(unsigned j=0;j<3;++j) cost.camera[j]=milli(pixels[offset+j]);
+    float peak=0;
+    for(int i=0;i<w*h*4;i+=4)
+        for(int j=0;j<3;++j) peak=std::max(peak,pixels[i+j]);
+    cost.peakLight=milli(peak);
+    cost.factor=milli(factor);
+}
+void profileFrame(unsigned tick,bool menu) {
+    static unsigned segment=0,lines=0,frame=0;
+#ifdef __PPU__
+    if(!frame) {
+        auto* marker=std::fopen("/app_home/world-corners.txt","rb");
+        corners::enabled=debug::requested(marker);
+        if(marker && std::fclose(marker)) corners::enabled=false;
+        char line[64];
+        std::snprintf(line,sizeof(line),"BNY_WORLD corners=%d slots=%u\n",
+                      int(corners::enabled),corners::slots);
+        platform::log(line);
+    }
+#endif
+    static bool wasMenu=false;
+    static gpu::mesh::Stats previous{};
+    static gpu::detail::QueueStats oldQueue{};
+    const auto cache=gpu::mesh::stats();
+    const auto queue=gpu::detail::queueStats;
+    ++frame;
+    if(menu!=wasMenu) { segment=0; wasMenu=menu; }
+    if(lines<512 && (cost.world.calls || cost.voxel.calls) &&
+       (++segment<=8 || segment%30==0)) {
+        char line[512];
+        const int n=std::snprintf(line,sizeof(line),
+            "BNY_DRAW f=%u t=%u menu=%d w=%u,%u,%u v=%u,%u,%u s=%u,%u,%u "
+            "ui=%u,%u,%u pick=%u,%u,%u model=%u,%u light=%u,%u,%u peak=%u factor=%u "
+            "cache=%u,%u,%u,%u,%u fifo=%u,%u,%u\n",
+            frame,tick,int(menu),cost.world.calls,cost.world.vertices,cost.world.us,
+            cost.voxel.calls,cost.voxel.vertices,cost.voxel.us,
+            cost.sprite.calls,cost.sprite.vertices,cost.sprite.us,
+            cost.ui.calls,cost.ui.vertices,cost.ui.us,
+            cost.selection.calls,cost.selection.vertices,cost.selection.us,
+            cost.peakModel,cost.peakVertices,cost.camera[0],cost.camera[1],cost.camera[2],
+            cost.peakLight,cost.factor,cache.hits-previous.hits,cache.misses-previous.misses,
+            cache.uploaded-previous.uploaded,cache.used,cache.wraps-previous.wraps,
+            queue.kicks-oldQueue.kicks,queue.wraps-oldQueue.wraps,unsigned(queue.waitUs-oldQueue.waitUs));
+        if(n>0 && n<int(sizeof(line))) platform::log(line);
+        ++lines;
+    }
+    previous=cache;
+    oldQueue=queue;
+    cost={};
+}
+#endif
+void submit(GLenum mode, GLint first, GLsizei count) {
+    if(first<0||count<0){fail(GL_INVALID_VALUE);return;}
+    if(!count) return;
+    auto shader=ctx.programs.find(ctx.program);
+    if(shader==ctx.programs.end()){fail(GL_INVALID_OPERATION);return;}
+#ifdef BARONY_PS3_DEBUG_PROFILE
+    DrawCost profile(shader->second.kind,count);
+#endif
+    Batch b(shader->second);
+    const unsigned end=unsigned(first)+count;
+    if(!b.setup(end)){fail(GL_INVALID_OPERATION);return;}
+    switch(mode){
+    case GL_TRIANGLES:
+        if(pick && b.source.model.data && first%6==0 && count%6==0) {
+            b.pickModel(first,end);
+            return;
+        }
+#ifndef BARONY_PS3_CPU_MODELS
+        if(!pick && first==0 && b.source.model.data && end==b.source.model.vertexCount()) {
+            const auto r=models::draw(b.state,b.p,b.source.model,b.light,b.scene);
+            if(r==gpu::mesh::Result::Drawn) return;
+            if(r==gpu::mesh::Result::Failed){fail(GL_INVALID_OPERATION);return;}
+        }
+#endif
+#ifdef BARONY_PS3_DEBUG_PROFILE
+        if(corners::enabled && !pick && b.p.kind==Pipeline::World &&
+           b.source.pos.n==3 && b.source.uv.n==2 && b.source.rgb.n==3) {
+            b.world(first,end);
+            break;
+        }
+#endif
+        for(unsigned i=first;i+2<end && b.ok;i+=3)
+            b.triangle(b.convert(i),b.convert(i+1),b.convert(i+2));
+        break;
+    case GL_TRIANGLE_FAN:
+        for(unsigned i=first+1;i+1<end && b.ok;++i)
+            b.triangle(b.convert(first),b.convert(i),b.convert(i+1));
+        break;
+    case GL_LINES:
+        for(unsigned i=first;i+1<end && b.ok;i+=2) b.line(b.convert(i),b.convert(i+1));
+        break;
+    case GL_LINE_LOOP:
+        for(unsigned i=first;i<end && b.ok;++i) b.line(b.convert(i),b.convert(i+1==end?first:i+1));
+        break;
+    case GL_POINTS:
+        if(b.p.kind!=Pipeline::Arc){fail(GL_INVALID_OPERATION);return;}
+        for(unsigned i=first;i<end && b.ok;++i) b.arc(i);
+        break;
+    default:fail(GL_INVALID_ENUM);return;
+    }
+    b.flush();
+    if(!b.ok) fail(GL_INVALID_OPERATION);
+}
+} // namespace barony::render
+extern "C" void glDrawArrays(GLenum mode,GLint first,GLsizei count){
+    barony::render::submit(mode,first,count);
+}

@@ -1,0 +1,49 @@
+# Build the PS3 executable
+
+The PS3 build uses the public PS3DEV toolchain. You can compile the port and run the offline checks without connecting a PS3 or installing the game. Run commands from the root of this checkout.
+
+## Windows with WSL 2
+
+Start with Git for Windows, PowerShell 7, `curl.exe` and WSL 2 on an x64 PC. For a first setup, read [setup-ppu.ps1](../tools/ps3/setup-ppu.ps1) before running it. It downloads and checks the Ubuntu and PS3DEV archives, registers a distribution named `BaronyPS3-Noble` under `%LOCALAPPDATA%\BaronyPS3`, and installs build dependencies in that distribution. It also fetches PSL1GHT under `out/ps3`. Use a separate distribution if that name already belongs to a different project.
+
+~~~powershell
+./tools/ps3/setup-ppu.ps1
+wsl.exe -d BaronyPS3-Noble --exec bash tools/ps3/deps.sh
+wsl.exe -d BaronyPS3-Noble --exec bash tools/ps3/game-build.sh Release
+~~~
+
+The equivalent steps for an existing Linux environment follow below. A checkout in the Linux filesystem can speed up compilation.
+
+## Linux x86-64
+
+The reference setup uses Ubuntu 24.04, [PS3DEV nightly-2026-11-16](https://github.com/ps3dev/ps3dev/releases/tag/nightly-2026-11-16) including portlibs and PPU GCC 13.2.0 under `/opt/ps3dev`. The toolchain file expects that path. Use Bash, Git, GNU coreutils, `flock`, CMake 3.24 or later, Ninja, Make, pkg-config, GCC, G++, Python 3.11 or later, libelf and OpenSSL. The [setup script](../tools/ps3/setup-ppu.ps1) records the exact archive URLs and SHA-256 values.
+
+Use a writable `/opt/barony/deps` dedicated to this project. [deps.sh](../tools/ps3/deps.sh) checks out pinned revisions of PhysicsFS, SDL_net and RapidJSON there. The first build fetches [PSL1GHT](https://github.com/ps3dev/PSL1GHT/tree/dd4e8c9be744e3273d665c393fa6d97a87402e2e) if it is missing.
+
+~~~bash
+bash tools/ps3/deps.sh
+JOBS=4 bash tools/ps3/game-build.sh Release
+~~~
+
+## Output and troubleshooting
+
+The main output is `out/ps3/build/Release/barony.elf`, a stripped PowerPC executable. The same directory contains the unstripped `barony_ppu` and `barony.map` for development. The build stops before packaging, signing or installation. An ELF alone cannot be installed from the XMB.
+
+- If the build reports that `src/Config.hpp` shadows the target configuration, move the old generated file out of the source directory. CMake writes the correct one under the build directory.
+- For a constructor-order or import check failure, confirm the toolchain version and the PSL1GHT revision. Those checks depend on the pinned libraries.
+- If the compiler runs short of memory, lower `JOBS`. Reuse the same build directory to resume.
+- The optional `Debug` configuration is intended for development and expects additional test infrastructure. Use `Release` for standalone data path selection.
+
+## Offline checks
+
+Run these in Linux or the WSL distribution. The Python suite includes synthetic data and gameplay fixtures. Some tests compile small C++ programs with GCC sanitizers.
+
+~~~bash
+python3 -B -m unittest discover -s tools/ps3/validation -p 'test_*.py'
+~~~
+
+See [Preparing your own data](PLAY.md) to build the separate Python utility and check your local installation.
+
+## Optional Windows reference build
+
+The [reference project](../tools/ps3/host) supports comparison with the PC simulation and direct LAN testing. It uses Visual Studio 2022 with the MSVC x64 C++ workload, Windows SDK, CMake, Git and a bootstrapped vcpkg checkout. Use the baseline in [vcpkg.json](../tools/ps3/host/vcpkg.json) and set `VCPKG_ROOT` to that checkout. From PowerShell run `./tools/ps3/build-host.ps1 -Configuration Release`. The PS3 build is independent of this optional target.

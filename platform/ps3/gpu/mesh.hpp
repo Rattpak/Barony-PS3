@@ -1,0 +1,49 @@
+#pragma once
+#include "gpu.hpp"
+
+namespace barony::gpu::mesh {
+// Compact immutable model vertices in local memory. Supplies homogeneous w
+// explicitly, so projection never depends on the missing-component default.
+struct Vertex { float x,y,z,w,r,g,b,a; };
+static_assert(sizeof(Vertex)==32);
+using Pack=void (*)(const void*, unsigned first, unsigned count, Vertex* destination);
+struct Source {
+    uint32_t slot,revision,count;
+    const void *data;
+    Pack pack;
+};
+struct Transform {
+    // Four model-view-projection rows, three RGB remap rows, two UV rows
+    // and four vectors for modulation, ambient, textured and solid addends.
+    float rows[13][4]{};
+};
+enum class Result { Drawn, Fallback, Failed };
+Result draw(const State&,const Source&,const Transform&,bool scene);
+struct Stats { uint32_t hits,misses,uploaded,used,wraps; };
+Stats stats();
+
+namespace detail {
+constexpr unsigned vertices=524288;
+struct Cache {
+    struct Entry { uint32_t slot,revision,count,first; };
+    static constexpr unsigned size=8192;
+    Entry entries[size]{};
+    unsigned used=0;
+    Entry& find(const Source &s) { return entries[s.slot%size]; }
+    bool resident(const Source &s) {
+        const auto& e=find(s);
+        return e.slot==s.slot && e.revision==s.revision && e.count==s.count && s.count;
+    }
+    bool fits(unsigned count) const { return count<=vertices-used; }
+    // Caller must finish pending draws before resetting the arena.
+    void reset() {
+        for(auto& e:entries) e={};
+        used=0;
+    }
+    void insert(const Source &s) {
+        find(s)={s.slot,s.revision,s.count,used};
+        used+=s.count;
+    }
+};
+}
+}

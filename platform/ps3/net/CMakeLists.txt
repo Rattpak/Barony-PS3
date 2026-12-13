@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.24)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(BaronyNetProbe LANGUAGES C CXX)
+    set(sdk /opt/ps3dev)
+    set(ports "${sdk}/portlibs/ppu")
+    set(deps /opt/barony/deps)
+    add_compile_options(-mcpu=cell -mhard-float -ffunction-sections -fdata-sections)
+endif()
+if(NOT CMAKE_CROSSCOMPILING OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "powerpc64")
+    message(FATAL_ERROR "Use tools/ps3/game/ppu.cmake")
+endif()
+
+# Keep upstream pristine. Patch private copies, never the cached dependency.
+set(upstream "${deps}/SDL_net")
+set(work "${CMAKE_CURRENT_BINARY_DIR}/sdl2_net")
+set(changes "${CMAKE_CURRENT_SOURCE_DIR}/psl1ght.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${changes}")
+set(net_sources)
+foreach(name SDLnet.c SDLnetTCP.c SDLnetUDP.c SDLnetselect.c)
+    configure_file("${upstream}/${name}" "${work}/${name}" COPYONLY)
+    list(APPEND net_sources "${work}/${name}")
+endforeach()
+execute_process(COMMAND git apply "${changes}" WORKING_DIRECTORY "${work}"
+                COMMAND_ERROR_IS_FATAL ANY)
+
+add_library(barony_net STATIC ${net_sources} barony_sockets.c)
+target_compile_definitions(barony_net PRIVATE BARONY_PS3)
+target_compile_options(barony_net PRIVATE -Werror=implicit-function-declaration)
+target_include_directories(barony_net PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+    PUBLIC "${upstream}" "${ports}/include/SDL2" "${sdk}/ppu/include")
+target_link_directories(barony_net PUBLIC "${ports}/lib" "${sdk}/ppu/lib")
+target_link_libraries(barony_net PUBLIC SDL2 net sysmodule)
+
+if(PROJECT_IS_TOP_LEVEL AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    add_executable(net_probe probe.cpp)
+    target_compile_features(net_probe PRIVATE cxx_std_17)
+    target_link_options(net_probe PRIVATE -Wl,--gc-sections,-Map,net_probe.map)
+    target_link_libraries(net_probe PRIVATE -Wl,--start-group barony_net SDL2 net sysmodule
+        gcm_sys rsx sysutil io audio rt lv2 m -Wl,--end-group)
+endif()
