@@ -611,6 +611,9 @@ int numdigits_sint16(Sint16 x)
 #ifdef BARONY_PS3
 #include "platform/ps3/game.hpp"
 #endif
+#ifdef BARONY_PS3_DEVTOOL
+#include "platform/ps3/dev/bridge.hpp"
+#endif
 void printlog(const char* str, ...)
 {
 	char newstr[1024] = { 0 };
@@ -620,6 +623,9 @@ void printlog(const char* str, ...)
 	va_start( argptr, str );
 	vsnprintf( newstr, 1023, str, argptr );
 	va_end( argptr );
+#ifdef BARONY_PS3_DEVTOOL
+    barony::dev::logLine(newstr);
+#endif
 #ifdef BARONY_PS3
     size_t len = strlen(newstr);
     if (!len || newstr[len-1] != '\n') newstr[len]='\n';

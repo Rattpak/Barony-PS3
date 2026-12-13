@@ -2,6 +2,7 @@
 
 #include "src/main.hpp"
 #include "src/game.hpp"
+#include "src/files.hpp"
 #include "src/entity.hpp"
 #include "src/player.hpp"
 #include "src/stat.hpp"
@@ -101,6 +102,10 @@ const char* levelMusic() {
     return "music/intermission.ogg";
 }
 } // namespace
+
+const char* currentAudioTheme() {
+    return holidayThemeDirs[getCurrentHoliday()];
+}
 
 const char* chooseMusic() {
     static const char* current = "music/intro.ogg";

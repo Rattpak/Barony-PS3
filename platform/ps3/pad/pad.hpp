@@ -5,4 +5,6 @@ namespace barony::pad {
 bool init();
 void pump();
 void shutdown();
+bool keyboardActive();
+bool keyboardPrompts(int player);
 } // namespace barony::pad

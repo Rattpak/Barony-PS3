@@ -1,7 +1,15 @@
 #include "pad.hpp"
 #include "controller.hpp"
+#include "key_reports.hpp"
 #include "physical.hpp"
 #include <io/pad.h>
+#include <io/kb.h>
+
+// The pinned SDL2 exports its keyboard core separately. Normally SDL video
+// starts this core; we use the RSX display directly and have no SDL window.
+extern "C" int SDL_KeyboardInit();
+extern "C" void SDL_KeyboardQuit();
+extern "C" int SDL_SendKeyboardKey(Uint8 state, SDL_Scancode code);
 
 // The linked SDL2 archive also contains a legacy PSL1GHT joystick driver.
 // It would enumerate the same pads and consume ioPadGetData reports a
@@ -32,7 +40,56 @@ struct Device {
 Device devices[MAX_PORT_NUM];
 bool active = false;
 bool ownsPad = false;
+bool ownsKeys = false;
+bool ownsSDLKeys = false;
+KeyReports keys;
+int keyboardPort = -1;
+Uint32 nextProbe = 0;
+
+void emitKey(SDL_Scancode code, bool down) {
+    SDL_SendKeyboardKey(down ? SDL_PRESSED : SDL_RELEASED, code);
 }
+
+void releaseKeyboard() {
+    keys.disconnect(emitKey);
+    keyboardPort = -1;
+}
+
+void pollKeyboard(bool intercepted) {
+    static_assert(KB_RAWKEY_A == SDL_SCANCODE_A && KB_RAWKEY_UP_ARROW == SDL_SCANCODE_UP);
+    if (!ownsKeys) return;
+    const auto now = SDL_GetTicks();
+    if (keyboardPort < 0 && !SDL_TICKS_PASSED(now, nextProbe)) return;
+    KbInfo info{};
+    if (intercepted || ioKbGetInfo(&info) != 0 || (info.info & 1) ||
+        (keyboardPort >= 0 && !info.status[keyboardPort])) {
+        releaseKeyboard();
+        nextProbe = now + 250;
+        return;
+    }
+    if (keyboardPort < 0) {
+        nextProbe = now + 250;
+        // Barony has a single local keyboard seat, independent of pad assignments.
+        for (int port = 0; port < MAX_KB_PORT_NUM; ++port) {
+            if (info.status[port] && !ioKbSetReadMode(port, KB_RMODE_PACKET) &&
+                !ioKbSetCodeType(port, KB_CODETYPE_RAW)) {
+                keyboardPort = port;
+                break;
+            }
+        }
+        if (keyboardPort < 0) return;
+    }
+    KbData data{};
+    if (ioKbRead(keyboardPort, &data) != 0 || data.nb_keycode < 0 || data.nb_keycode > MAX_KEYCODES) {
+        releaseKeyboard();
+        nextProbe = now + 250;
+        return;
+    }
+    keys.report(data.keycode, data.nb_keycode, data.mkey._KbMkeyU.mkeys, emitKey);
+}
+}
+
+bool keyboardActive() { return keys.keyboard; }
 
 #ifdef BARONY_PS3_DEBUG_PROFILE
 Attachment attachedTo(SDL_GameController* controller) {
@@ -64,6 +121,9 @@ bool init() {
         return false;
     }
     ownsPad = !alreadyReady;
+    ownsSDLKeys = SDL_GetKeyFromScancode(SDL_SCANCODE_A) == SDLK_UNKNOWN && SDL_KeyboardInit() == 0;
+    ownsKeys = SDL_GetKeyFromScancode(SDL_SCANCODE_A) == SDLK_a && ioKbInit(MAX_KB_PORT_NUM) == 0;
+    nextProbe = SDL_GetTicks();
     return true;
 }
 
@@ -71,6 +131,7 @@ void pump() {
     if (!active) return;
     padInfo2 info{};
     const bool ready = ioPadGetInfo2(&info) == PAD_OK;
+    pollKeyboard(ready && (info.info & 1));
     // The pinned SDL decrements all queued add indices on removal. Handle
     // unplugged pads before queuing any new arrivals in this sample.
     const auto present = [&info](unsigned i) {
@@ -113,6 +174,7 @@ void pump() {
         // Zero length means no change, including during held actions.
         if (rc == PAD_OK && data.len == 0) continue;
         const State state = rc == PAD_OK ? decode(data.button, data.len, device.pressure) : State{};
+        keys.pad(port.previous(), state);
         if (!port.submit(state)) {
             std::printf("[Pad] update failed for port %u: %s\n", i + 1, SDL_GetError());
             port.detach();
@@ -123,6 +185,10 @@ void pump() {
 
 void shutdown() {
     if (!active) return;
+    releaseKeyboard();
+    if (ownsKeys) ioKbEnd();
+    if (ownsSDLKeys) SDL_KeyboardQuit();
+    ownsKeys = ownsSDLKeys = false;
     for (auto& device : devices) device.port.detach();
     SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
     if (ownsPad) ioPadEnd();

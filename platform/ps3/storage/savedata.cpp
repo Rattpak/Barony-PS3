@@ -1,5 +1,6 @@
 #include "native_game.hpp"
 #include "device.hpp"
+#include "startup.hpp"
 #ifdef BARONY_PS3_STORAGE_PROBE
 #include "probe_internal.hpp"
 #else
@@ -19,6 +20,7 @@
 #include <dirent.h>
 #else
 #ifdef BARONY_SAVEDATA_TEST
+#include <thread>
 // Compile the identical callbacks against the pinned public headers on Linux.
 // Pointer mode SI is specific to the ILP32 PPU ABI.
 #include <ppu-types.h>
@@ -43,6 +45,9 @@ bool mainThreadKnown = false;
 #endif
 }
 void setWaitPump(void (*present)(bool)) noexcept {
+#if defined(BARONY_PS3) || defined(BARONY_SAVEDATA_TEST)
+    if (!present) drainTitleWrites();
+#endif
 #if !defined(BARONY_DEBUG_FILE_BANKS) && !defined(BARONY_SAVEDATA_TEST)
     // Failed registration must not enable the unregistered fallback,
     // which polls sysutil on the thread making the request.
@@ -52,6 +57,67 @@ void setWaitPump(void (*present)(bool)) noexcept {
 }
 
 namespace detail {
+#if !defined(BARONY_DEBUG_FILE_BANKS) && !defined(BARONY_PS3_STORAGE_PROBE)
+#ifdef BARONY_SAVEDATA_TEST
+static const auto ownerThread = std::this_thread::get_id();
+static std::thread profileWorker;
+bool foregroundThread() noexcept { return std::this_thread::get_id() == ownerThread; }
+bool startProfileWorker(void (*work)()) noexcept {
+    try { profileWorker = std::thread(work); }
+    catch (...) { return false; }
+    return true;
+}
+bool joinProfileWorker() noexcept {
+    if (profileWorker.get_id() == std::this_thread::get_id()) return false;
+    if (profileWorker.joinable()) profileWorker.join();
+    return true;
+}
+#elif defined(BARONY_PS3)
+static sys_ppu_thread_t profileWorker;
+static bool launched = false;
+static std::atomic<bool> profileDone{false};
+static void (*profileTask)() = nullptr;
+bool foregroundThread() noexcept {
+    sys_ppu_thread_t id = 0;
+    return pump && mainThreadKnown && sysThreadGetId(&id) == 0 && id == mainThread;
+}
+static void profileEntry(void*) {
+    profileTask();
+    profileDone.store(true, std::memory_order_release);
+    sysThreadExit(0);
+}
+bool startProfileWorker(void (*work)()) noexcept {
+    if (!foregroundThread() || launched) return false;
+    profileTask = work;
+    profileDone.store(false, std::memory_order_relaxed);
+    char label[] = "BaronyProfile";
+    launched = sysThreadCreate(&profileWorker, profileEntry, nullptr, 1002, 128 * 1024,
+                               THREAD_JOINABLE, label) == 0;
+    return launched;
+}
+bool joinProfileWorker() noexcept {
+    if (!launched) return true;
+    sys_ppu_thread_t caller = 0;
+    if (!sysThreadGetId(&caller) && caller == profileWorker) return false;
+    const bool foreground = foregroundThread();
+    auto next = sysGetSystemTime() + 250000;
+    bool enabled = foreground;
+    while (!profileDone.load(std::memory_order_acquire)) {
+        if (foreground) sysUtilCheckCallback();
+        if (enabled && sysGetSystemTime() >= next) {
+            try { pump(true); } catch (...) { enabled = false; }
+            next = sysGetSystemTime() + 125000;
+        }
+        sysUsleep(1000);
+    }
+    u64 code = 0;
+    if (sysThreadJoin(profileWorker, &code) || code) std::printf("[storage] profile worker join failed\n");
+    launched = false;
+    return true;
+}
+#endif
+#endif
+
 #ifdef BARONY_PS3_STORAGE_PROBE
 static std::atomic<Fault> injected{Fault::none};
 void inject(Fault fault) { injected.store(fault); }
@@ -552,6 +618,26 @@ class ProfileDevice final : public Device {
         if (indexed) present = query.present;
         return result;
     }
+    Result play(ProgressRecord& tutorial, ProgressRecord& character) override {
+        // Use the existing complete listing and the same SP then MP order as
+        // anySaveFileExists. An empty directory costs no additional request.
+        if (!indexed || (tutorial.key != 207 && tutorial.key != 208)) return Result::invalidPath;
+        Key first = 0;
+        while (first < 200 && !present[first]) ++first;
+        if (first == 200) return Result::ok;
+        // The tutorial would otherwise be fetched on this same worker. Add
+        // both banks of one small candidate, keeping the normal grouped
+        // transfer limit and status/ownership checks. No additional writes.
+        character.key = first;
+        Request query(tutorial.key);
+        query.readback = &tutorial.banks;
+        query.grouped = true;
+        query.count = 2;
+        query.extra[0] = Transfer(first);
+        query.extra[0].readback = &character.banks;
+        const auto status = load(query);
+        return status == Result::ok && query.oversized ? Result::invalidSize : status;
+    }
     Result progress(ProgressGroup& group, bool writing) override {
         Request query(badKey);
         query.count = 0;
@@ -611,7 +697,8 @@ bool nativeGame(bool finishing, const char* scenario, const char* runId, unsigne
         return false;
     };
     const bool resume = scenario && !std::strcmp(scenario, "nativereload");
-    if (!stage || !scenario || (!resume && std::strcmp(scenario, "nativesave")) ||
+    const bool death = scenario && !std::strcmp(scenario, "nativedeath");
+    if (!stage || !scenario || (!resume && !death && std::strcmp(scenario, "nativesave")) ||
             !validId(origin) || !validId(runId) || !seed || seed > 0x7fffffffu ||
             resume == !std::strcmp(runId, origin)) return fail(Result::wrongOwner);
     char identity[sizeof(marker)];
@@ -635,7 +722,7 @@ bool nativeGame(bool finishing, const char* scenario, const char* runId, unsigne
     if (status != Result::ok) return fail(status);
     char slot[112] = "bytes=0 generation=0 crc=0 stamp=0";
     if (finishing || resume) {
-        status = inspectNativeSlot(pair, slot, sizeof(slot));
+        status = inspectNativeSlot(pair, slot, sizeof(slot), death);
         if (status != Result::ok) return fail(status);
     } else if (!request.noDirectory) return fail(Result::wrongOwner);
     char evidence[192];

@@ -4,6 +4,7 @@
 #define GL_GLEXT_PROTOTYPES
 #include <SDL_opengl.h>
 #include "gpu/gpu.hpp"
+#include "world_corners.hpp"
 #include "src/shader.hpp"
 #include <algorithm>
 #include <array>
@@ -57,7 +58,8 @@ struct Attribute {
     int components=0;
     bool enabled=false;
 };
-struct Array { Attribute attrib[3]; };
+struct Array { Attribute attrib[3]; corners::Plan plan; };
+struct Buffer { Bytes bytes; uint64_t version=0; };
 struct Context {
     State state{};
     Rect viewport{}, scissor{};
@@ -69,7 +71,8 @@ struct Context {
     bool smoothLines=false;
     std::unordered_map<unsigned,Program> programs;
     std::unordered_map<unsigned,Texture> textures;
-    std::unordered_map<unsigned,Bytes> buffers;
+    uint64_t bufferVersion=0;
+    std::unordered_map<unsigned,Buffer> buffers;
     std::unordered_map<unsigned,Array> arrays;
     std::unordered_map<unsigned,unsigned> colors;
 };

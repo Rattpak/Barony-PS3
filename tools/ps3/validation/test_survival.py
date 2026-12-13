@@ -10,7 +10,7 @@ import unittest
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_game import fields
+from check_game import captures, fields, stages
 from host.check_survival import verify, check
 
 
@@ -69,7 +69,8 @@ class SurvivalTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     verify(events, info)
 
-    def test_debug_transport(self):
+    @staticmethod
+    def debug_rows():
         events, info = sample()
         info["seed"] = 371970
         rows = []
@@ -97,6 +98,47 @@ class SurvivalTest(unittest.TestCase):
                 name = "progress"
             rows.append(dict(info, scenario="survival", stage=name, result="PASS", tick=event["tick"],
                              detail=" ".join(f"{key}={value}" for key, value in state.items())))
+        return rows, info
+
+    def test_native_death(self):
+        rows, info = self.debug_rows()
+        info["scenario"] = "nativedeath"
+        names = [row["stage"] for row in rows]
+        i = names.index("survival_death")
+        rows[i+1:i+1] = [dict(rows[i], stage="survival_gameover"),
+                         dict(rows[i], stage="survival_settled")]
+        for j, row in enumerate(rows):
+            row["scenario"] = info["scenario"]
+            if not row["stage"].startswith("survival_") and "event=survival_" not in row["detail"]:
+                continue
+            state = fields(row)
+            state.update(fr=min(j, i+2) if j<=i+3 else j, dp=int(i<=j<=i+1),
+                         sc=123 if row["stage"]=="survival_restart" else 0,
+                         ct=j, ms=min(j*20,(i+3)*20))
+            if i <= j <= i+2:
+                state.update(sl=-1,di=-1)
+            event = next((s for s in row["detail"].split() if s.startswith("event=")), "")
+            row["detail"] = " ".join(f"{k}={v}" for k,v in state.items()) + " " + event
+        self.assertNotIn("survival_hit", captures("nativedeath"))
+        self.assertIn("survival_hit", captures("survival"))
+        self.assertEqual(stages("nativedeath"), [r["stage"] for r in rows if r["stage"]!="progress"]
+                         + ["native_slot"])
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            check(Path(folder), info, rows, fields)
+            for index, old, new in [(i, "sl=-1", "sl=0"), (i+2, "dp=0", "dp=1"),
+                                   (i+3, "di=0", "di=1"), (i+4, "sc=123", "sc=0")]:
+                changed = list(rows)
+                changed[index] = dict(rows[index], detail=rows[index]["detail"].replace(old,new))
+                with self.assertRaises(RuntimeError):
+                    check(Path(folder), info, changed, fields)
+            with self.assertRaises(RuntimeError):
+                check(Path(folder), info, rows[:i]+[dict(rows[i],stage="capture")]+rows[i:], fields)
+            for row in rows[i:i+2]:
+                row["detail"] = row["detail"].replace("dp=1", "dp=0")
+            check(Path(folder), info, rows, fields)
+
+    def test_debug_transport(self):
+        rows, info = self.debug_rows()
 
         def record(key, generation, data=None):
             payload = json.dumps(data).encode() if data else b""

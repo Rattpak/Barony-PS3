@@ -3,7 +3,7 @@ import json
 import re
 
 
-PAIR = {"nativesave": "floor", "nativereload": "reload"}
+PAIR = {"nativesave": "floor", "nativereload": "reload", "nativedeath": "survival"}
 DETAIL = re.compile(r"origin=([0-9a-f]{16}) bytes=(\d+) generation=(\d+) crc=(\d+) "
                     r"stamp=(\d+) loads=(\d+) stores=(\d+)")
 
@@ -45,13 +45,22 @@ def inspect(folder, info, rows):
             require(not any(snapshot), "first launch requires a new directory")
         snapshots.append(snapshot)
     before, after = snapshots
+    if info["scenario"] == "nativedeath":
+        # Startup, dungeon, deletion, restart. The on-device inspector also
+        # validates the preceding deletion record against the live generation.
+        require(after[1] >= 4 and stores >= 4, "incomplete native death journal")
     require(after[1] >= before[1] and (after[1] != before[1] or after == before),
             "native save generation regressed or changed in place")
     return before, after
 
 
+def storage_clean(log):
+    return all(line == "[storage] title profile: OK"
+               for line in log.splitlines() if "[storage]" in line)
+
+
 def check(folder, info, rows, log):
-    require("[storage]" not in log, "native savedata errors")
+    require(storage_clean(log), "native savedata errors")
     before, after = inspect(folder, info, rows)
     if info["scenario"] == "nativereload":
         source = info["nativeOrigin"]
@@ -64,6 +73,6 @@ def check(folder, info, rows, log):
                 assessment["run"] == source and assessment["environment"] == "DEX", "unverified source")
         first_log = (prior / "tty.log").read_text(encoding="utf-8", errors="replace")
         first_rows = [json.loads(m) for m in re.findall(r"BNY (\{.+\})", first_log)]
-        require("[storage]" not in first_log and inspect(prior, metadata, first_rows)[1] == before,
+        require(storage_clean(first_log) and inspect(prior, metadata, first_rows)[1] == before,
                 "cold read differs from the saved slot")
     print(f"PASS native slot 0 in {info['nativeOrigin']} with {after[0]} bytes, generation {after[1]}")

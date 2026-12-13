@@ -3,13 +3,14 @@
 #include "voxel_draw.hpp"
 #include "tiles/atlas.hpp"
 #include "src/engine/voxel_mesh.hpp"
+#include "world_corners.hpp"
 #ifdef BARONY_PS3_DEBUG_PROFILE
 #include "game.hpp"
 #include "gpu/commands.hpp"
-#include "world_corners.hpp"
 #include <cstdio>
 #ifdef __PPU__
 #include "debug_marker.hpp"
+#include "gpu/flip.hpp"
 #include <sys/systime.h>
 #else
 #include <chrono>
@@ -30,6 +31,7 @@ struct QueryCost {
 } query{};
 struct FrameCost {
     PassCost world,voxel,sprite,ui,selection;
+    unsigned culledCalls,culledVertices;
     unsigned peakModel,peakVertices,camera[3],peakLight,factor;
 } cost{};
 uint64_t timeUs() {
@@ -50,6 +52,7 @@ struct DrawCost {
          count(n),start(timeUs()){}
     ~DrawCost() {
         pass.us+=unsigned(timeUs()-start);
+        if(!count) return; // include culling cost, count only submitted geometry
         ++pass.calls;
         pass.vertices+=count;
         if(&pass==&cost.voxel && count>cost.peakVertices && voxels::isModelVao(ctx.array)) {
@@ -67,8 +70,8 @@ Vec mul(const Values& m,const Vec& v) {
 }
 Vec value(const Values& a){return {a[0],a[1],a[2],a[3]};}
 
-// Keep only object-space bounds across queries. Camera, transforms, depth,
-// dither, and entity identity are always evaluated for the current query.
+// Share only object-space bounds between rendering and picking. Evaluate
+// camera, transforms, depth, dither and entity identity on every submission.
 struct PickBox {
     Vec low,high;
     void transform(const Values& m) {
@@ -87,6 +90,37 @@ struct PickBox {
         low=lo; high=hi;
     }
     static picking::Vertex clip(const Vec& v) { return {v[0],v[1],v[2],v[3]}; }
+    bool outside(float epsilon) const {
+        // Use the most permissive W for the whole box. Never divide by W,
+        // including for a model that straddles the eye or a clip plane.
+        for(unsigned i=0;i<4;++i)
+            if(!std::isfinite(low[i]) || !std::isfinite(high[i])) return false;
+        const float edge=high[3]+epsilon;
+        for(unsigned i=0;i<3;++i)
+            if(low[i]>edge || high[i]<-edge) return true;
+        return false;
+    }
+    bool offscreen(const Values& mvp,const Values* u) const {
+        auto box=*this;
+        box.transform(mvp);
+        // The RSX DP4 may round differently. Bound the sum of absolute
+        // products, so large terms that cancel still get a safe margin.
+        float scale=1;
+        for(unsigned col=0;col<4;++col) {
+            const auto* c=&mvp.v[col*4];
+            const float weight=std::fabs(c[0])+std::fabs(c[1])+std::fabs(c[2])+std::fabs(c[3]);
+            scale+=weight*std::max(std::fabs(low[col]),std::fabs(high[col]));
+        }
+        const float epsilon=1.e-5f*scale;
+        if(!box.outside(epsilon)) return false;
+        // A fogged model or a missed allocation can take the streamed CPU
+        // path. Require its differently ordered multiplies to agree as well.
+        box=*this;
+        box.transform(u[Model]);
+        box.transform(u[View]);
+        box.transform(u[Proj]);
+        return box.outside(epsilon);
+    }
 };
 PickBox bounds(voxels::View model) {
     struct Entry {
@@ -115,6 +149,7 @@ PickBox bounds(voxels::View model) {
 struct Stream {
     const unsigned char* bytes=nullptr;
     unsigned n=0;
+    uint64_t version=0;
     Vec get(unsigned i,Vec v={0,0,0,1})const{
         if(n) std::memcpy(v.data(),bytes+i*n*sizeof(float),n*sizeof(float));
         return v;
@@ -123,6 +158,7 @@ struct Stream {
 struct Source {
     voxels::View model{};
     Stream pos,uv,rgb;
+    corners::Plan* plan=nullptr;
     bool init(const Program& p,unsigned limit) {
         if(voxels::isModelVao(ctx.array)) {
             model=voxels::lookup(ctx.array);
@@ -130,6 +166,7 @@ struct Source {
         }
         const auto it=ctx.arrays.find(ctx.array);
         if(it==ctx.arrays.end()) return false;
+        plan=&it->second.plan;
         Stream* streams[]={&pos,&uv,&rgb};
         for(int i=0;i<3;++i){
             int loc=p.attributes[i];
@@ -138,8 +175,8 @@ struct Source {
             if(!attr.enabled) continue;
             const auto buf=ctx.buffers.find(attr.buffer);
             if(buf==ctx.buffers.end()||!attr.components||
-               limit>buf->second.size()/(sizeof(float)*attr.components)) return false;
-            *streams[i]={buf->second.data(),unsigned(attr.components)};
+               limit>buf->second.bytes.size()/(sizeof(float)*attr.components)) return false;
+            *streams[i]={buf->second.bytes.data(),unsigned(attr.components),buf->second.version};
         }
         return pos.n>0;
     }
@@ -174,8 +211,8 @@ struct Batch {
     Texture *texture=nullptr,*light=nullptr;
     picking::Draw id{picking::Role::Skip};
     picking::AlphaMask mask{};
-    gpu::Vertex vertices[384];
-    gpu::Bias biases[384];
+    gpu::Vertex vertices[corners::batch];
+    gpu::Bias biases[corners::batch];
     size_t count=0;
     bool ok=true, compose=false, scene=false;
     explicit Batch(const Program& prog):p(prog),u(prog.u),state(currentState()){}
@@ -259,9 +296,17 @@ struct Batch {
             }
         }
     }
+    template<bool fixedWorld=false>
     Vertex convert(unsigned i) const {
         Vec pos,uv={},rgb={1,1,1,1},offset{};
-        if(source.model.data) {
+        if constexpr(fixedWorld) {
+            // World submission has already validated all three strides.
+            // Avoid variable-sized memcpy calls for the common 3/2/3 case.
+            pos[3]=1;
+            std::memcpy(pos.data(),source.pos.bytes+i*12,12);
+            std::memcpy(uv.data(),source.uv.bytes+i*8,8);
+            std::memcpy(rgb.data(),source.rgb.bytes+i*12,12);
+        } else if(source.model.data) {
             auto v=source.model.vertex(i);
             pos={v.x,v.y,v.z,1};
             rgb={v.r,v.g,v.b,1};
@@ -270,7 +315,7 @@ struct Batch {
             uv=source.uv.get(i);
             rgb=source.rgb.get(i,rgb);
         }
-        auto kind=p.kind;
+        const auto kind=fixedWorld ? Pipeline::World : p.kind;
         Vec clip;
         if(kind==Pipeline::Frame){
             clip=pos;
@@ -294,7 +339,7 @@ struct Batch {
             const bool world=kind==Pipeline::World || kind==Pipeline::Occluder;
             if(!world) pos=mul(u[Model],pos);
             clip=mul(u[Proj],mul(u[View],pos));
-            if(!pick) {
+            if(fixedWorld || !pick) {
                 if(world) ps3::tiles::resolve(uv[0],uv[1]);
                 if(kind==Pipeline::Voxel) {
                     rgb[3]=0;
@@ -329,8 +374,43 @@ struct Batch {
         return {{clip[0],clip[1],clip[2],clip[3],uv[0],uv[1],rgb[0],rgb[1],rgb[2],rgb[3]},
                 {offset[0],offset[1],offset[2],offset[3]}};
     }
-#ifdef BARONY_PS3_DEBUG_PROFILE
+    void indexedWorld(const uint16_t* refs,unsigned end) {
+        // References are relative to this flush. A corner is transformed
+        // on its first use in every batch, even if the VAO is unchanged.
+        const bool flip=texture && texture->target;
+        for(unsigned base=0;base<end && ok;base+=corners::batch) {
+            const unsigned n=std::min(end-base,corners::batch);
+            for(unsigned j=0;j<n;++j) {
+                const unsigned i=base+j,prior=refs[i];
+                auto& v=vertices[j];
+                if(prior==j) {
+                    const auto point=convert<true>(i);
+                    v=point;
+                    if(compose) biases[j]=point.bias;
+                } else {
+                    v=vertices[prior];
+                    if(compose) biases[j]=biases[prior];
+                    float uv[2];
+                    std::memcpy(uv,source.uv.bytes+i*sizeof(uv),sizeof(uv));
+                    ps3::tiles::resolve(uv[0],uv[1]);
+                    v.u=uv[0]; v.v=flip ? 1-uv[1] : uv[1];
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(__PPU__)
+                    ++corners::hits;
+#endif
+                }
+            }
+            count=n;
+            flush();
+        }
+    }
     void world(unsigned first,unsigned end) {
+        if(corners::indexed && !first && !(end%3) && source.plan) {
+            if(auto* refs=source.plan->get(end,source.pos.bytes,source.pos.version,
+                                          source.rgb.bytes,source.rgb.version)) {
+                indexedWorld(refs,end);
+                return;
+            }
+        }
         // Adjacent tile faces share positions and lighting, often with
         // different UVs. Only reuse results from this draw's immutable
         // streams and uniforms. A collision must match both byte strings.
@@ -348,7 +428,7 @@ struct Batch {
                 const auto offset=(prior[slot]-1)*stride;
                 if(!std::memcmp(position,source.pos.bytes+offset,stride) &&
                    !std::memcmp(color,source.rgb.bytes+offset,stride)) {
-#ifndef __PPU__
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(__PPU__)
                     ++corners::hits;
 #endif
                     auto v=saved[slot];
@@ -365,7 +445,6 @@ struct Batch {
         for(unsigned i=first;i+2<end && ok;i+=3)
             triangle(point(i),point(i+1),point(i+2));
     }
-#endif
     void flush(){
         if(count && ok) {
             const auto* bias=compose ? biases : nullptr;
@@ -386,7 +465,7 @@ struct Batch {
             biases[count+2]=c.bias;
         }
         vertices[count++]=a; vertices[count++]=b; vertices[count++]=c;
-        if(count==384) flush();
+        if(count==corners::batch) flush();
     }
     void line(Vertex a,Vertex b) {
         if(a.w<=0||b.w<=0||!state.viewport.w||!state.viewport.h) return;
@@ -471,7 +550,7 @@ void profileFrame(unsigned tick,bool menu) {
 #ifdef __PPU__
     if(!frame) {
         auto* marker=std::fopen("/app_home/world-corners.txt","rb");
-        corners::enabled=debug::requested(marker);
+        corners::enabled=!marker || debug::requested(marker);
         if(marker && std::fclose(marker)) corners::enabled=false;
         char line[64];
         std::snprintf(line,sizeof(line),"BNY_WORLD corners=%d slots=%u\n",
@@ -485,14 +564,30 @@ void profileFrame(unsigned tick,bool menu) {
     const auto cache=gpu::mesh::stats();
     const auto queue=gpu::detail::queueStats;
     ++frame;
+#if defined(__PPU__) && !defined(NDEBUG)
+    // Count completed flips, not queued presents. Values are cumulative,
+    // including loading screens. Compare two samples inside one steady run.
+    const auto& flip=gpu::detail::flipState;
+    if (flip.enabled && (frame<=3 || !(frame%60))) {
+        char line[320];
+        const int n=std::snprintf(line,sizeof(line),
+            "BNY_FLIP f=%u t=%u sent=%u done=%u stamp=%lld blank=%llu "
+            "cadence=%u,%u,%u,%u age=%llu wait=%llu wraps=%u fifo=%llu\n",
+            frame,tick,flip.submitted,flip.completed,(long long)flip.lastUs,
+            (unsigned long long)flip.blanks,flip.single,flip.doubled,flip.longer,flip.invalid,
+            (unsigned long long)flip.ageUs,(unsigned long long)flip.waitUs,
+            queue.wraps,(unsigned long long)queue.waitUs);
+        if(n>0 && n<int(sizeof(line))) platform::log(line);
+    }
+#endif
     if(menu!=wasMenu) { segment=0; wasMenu=menu; }
-    if(lines<512 && (cost.world.calls || cost.voxel.calls) &&
+    if(lines<512 && (cost.world.calls || cost.voxel.calls || cost.culledCalls) &&
        (++segment<=8 || segment%30==0)) {
         char line[512];
         const int n=std::snprintf(line,sizeof(line),
             "BNY_DRAW f=%u t=%u menu=%d w=%u,%u,%u v=%u,%u,%u s=%u,%u,%u "
             "ui=%u,%u,%u pick=%u,%u,%u model=%u,%u light=%u,%u,%u peak=%u factor=%u "
-            "cache=%u,%u,%u,%u,%u fifo=%u,%u,%u\n",
+            "cache=%u,%u,%u,%u,%u fifo=%u,%u,%u culled=%u,%u\n",
             frame,tick,int(menu),cost.world.calls,cost.world.vertices,cost.world.us,
             cost.voxel.calls,cost.voxel.vertices,cost.voxel.us,
             cost.sprite.calls,cost.sprite.vertices,cost.sprite.us,
@@ -501,7 +596,8 @@ void profileFrame(unsigned tick,bool menu) {
             cost.peakModel,cost.peakVertices,cost.camera[0],cost.camera[1],cost.camera[2],
             cost.peakLight,cost.factor,cache.hits-previous.hits,cache.misses-previous.misses,
             cache.uploaded-previous.uploaded,cache.used,cache.wraps-previous.wraps,
-            queue.kicks-oldQueue.kicks,queue.wraps-oldQueue.wraps,unsigned(queue.waitUs-oldQueue.waitUs));
+            queue.kicks-oldQueue.kicks,queue.wraps-oldQueue.wraps,unsigned(queue.waitUs-oldQueue.waitUs),
+            cost.culledCalls,cost.culledVertices);
         if(n>0 && n<int(sizeof(line))) platform::log(line);
         ++lines;
     }
@@ -529,18 +625,25 @@ void submit(GLenum mode, GLint first, GLsizei count) {
         }
 #ifndef BARONY_PS3_CPU_MODELS
         if(!pick && first==0 && b.source.model.data && end==b.source.model.vertexCount()) {
-            const auto r=models::draw(b.state,b.p,b.source.model,b.light,b.scene);
+            const auto mvp=models::product(b.u[Proj],models::product(b.u[View],b.u[Model]));
+            if(bounds(b.source.model).offscreen(mvp,b.u)) {
+#ifdef BARONY_PS3_DEBUG_PROFILE
+                ++cost.culledCalls;
+                cost.culledVertices+=count;
+                profile.count=0;
+#endif
+                return;
+            }
+            const auto r=models::draw(b.state,b.p,b.source.model,b.light,b.scene,mvp);
             if(r==gpu::mesh::Result::Drawn) return;
             if(r==gpu::mesh::Result::Failed){fail(GL_INVALID_OPERATION);return;}
         }
 #endif
-#ifdef BARONY_PS3_DEBUG_PROFILE
         if(corners::enabled && !pick && b.p.kind==Pipeline::World &&
            b.source.pos.n==3 && b.source.uv.n==2 && b.source.rgb.n==3) {
             b.world(first,end);
             break;
         }
-#endif
         for(unsigned i=first;i+2<end && b.ok;i+=3)
             b.triangle(b.convert(i),b.convert(i+1),b.convert(i+2));
         break;

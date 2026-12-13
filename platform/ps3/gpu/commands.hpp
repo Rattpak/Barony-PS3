@@ -11,13 +11,15 @@ struct QueueStats {
 };
 inline QueueStats queueStats{};
 
+struct SamplerState {
 #ifndef NDEBUG
-struct SamplerTrial {
-    bool enabled = false;
+    bool enabled = true;
     uint64_t descriptors = 0, kept = 0;
-};
-inline SamplerTrial samplerTrial;
+#else
+    static constexpr bool enabled = true;
 #endif
+};
+inline SamplerState samplerState;
 
 class CommandState {
     State previous{};
@@ -31,11 +33,9 @@ public:
     enum : unsigned {
         Viewport=1, Scissor=2, Depth=4, Cull=8, Blend=16,
         Alpha=32, Shader=64, Sampler=128, All=255,
-#ifndef NDEBUG
         // Keep this out of All. The first draw after a reset must always
         // establish a complete sampler before a descriptor-only change.
         KeepControls=256,
-#endif
     };
     void reset(){valid=false;}
     unsigned changes(const State& s,Rect resolved,bool bias,bool scene,bool mesh,bool dirty) {
@@ -55,11 +55,9 @@ public:
             if(next!=variant) mask|=Shader;
             if(s.texture!=p.texture || s.linear!=p.linear || s.repeat!=p.repeat ||
                (s.texture && dirty)) mask|=Sampler;
-#ifndef NDEBUG
-            if(samplerTrial.enabled && !dirty && s.texture && p.texture &&
+            if(samplerState.enabled && !dirty && s.texture && p.texture &&
                s.texture!=p.texture && next==variant &&
                s.linear==p.linear && s.repeat==p.repeat) mask|=KeepControls;
-#endif
         }
         previous=s;
         clip=resolved;

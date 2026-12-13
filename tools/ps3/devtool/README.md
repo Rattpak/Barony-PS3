@@ -1,0 +1,69 @@
+# Barony PS3 developer console
+
+For a live connection, [build with the developer console enabled](../../../docs/BUILD.md#optional-developer-console). The default build leaves it off. You can try the offline demo without a PS3.
+
+Double-click **Barony Dev Tool.cmd** on Windows. Leave its console open
+while you play. It launches a dashboard in your browser and waits for
+the matching PS3 build. You can also run this command from the repository
+root with Python 3.10 or newer.
+
+```powershell
+python -B tools/ps3/devtool/dashboard.py --open
+```
+
+The dashboard serves [127.0.0.1:57170](http://127.0.0.1:57170/) on this PC. Omit `--open` to open the URL yourself. Stop it with Ctrl+C. Scripts and styles are local. No Python packages or game assets are required on the PC.
+
+## Offline demo and checks
+
+```powershell
+python -B tools/ps3/devtool/dashboard.py --demo --open
+python -B -m unittest discover -s tools/ps3/devtool -v
+```
+
+The demo displays a **Simulation** badge and generates telemetry in memory. Commands produce simulated replies without changing gameplay. The demo and live server share one HTTP port, so stop one before starting the other. The tests use an ephemeral loopback HTTP listener and an in-memory substitute for the UDP socket.
+
+## Live connection
+
+Run a Barony PS3 build containing the developer bridge. The PC must own `10.1.1.1` on the dedicated link. It binds UDP port 57169 and exchanges packets only with `10.1.1.2:57168`. While running, the tool sends one `HELLO 1` every second. The server retries a missing adapter every three seconds without changing network settings.
+
+The page shows **Connected** after receiving frame statistics. After three seconds without a sample it displays **Offline**, retains the last reported values and disables command submission. A new console session clears the performance chart. The event log spans sessions while the server runs.
+
+Use the dedicated private link. The game protocol uses UDP with fixed endpoints and a session identifier. It provides no transport encryption or authentication. The HTTP server binds only to IPv4 loopback. Submission requires the local origin, matching host, a per-process request token and the active game session.
+
+## Reading the dashboard
+
+- **Frame rate** charts the reported FPS over 15, 30 or 60 seconds. Average frame time and slowest frame are for the latest console sample interval, normally half a second. Range shows minimum and maximum sampled FPS over the selected chart.
+- **Hardware** shows used and total XDR user memory and RSX local memory in MiB. Hover a bar for free space. Textures include render targets. Draws, triangles, uploads and waits are counter differences divided by elapsed frames. A dash means no usable interval yet.
+- **SPU jobs** shows a reported count or unavailable when the game supplies no measurement. It does not estimate utilization.
+- **Live log** keeps up to 500 matching events in a fixed scrolling window. It follows new entries until you scroll up. Your place stays fixed even as old messages roll off the list. Scroll to the bottom, press End with the log focused, or click the new-entry count to follow again. Pause holds the displayed entries until you resume. Recording continues in both modes.
+- **Save Log** beside the filters downloads `barony-ps3.log` with up to 5,000 recent events as UTF-8 text, including filtered and paused events. Save before closing the PC server to keep the history. Review logs for private details before sharing. Telemetry drops are the console's own cumulative counter.
+
+## Hitches
+
+The bridge logs each gameplay sample whose slowest frame exceeds 100 ms. The chart marks it in amber. After three seconds without telemetry, reconnecting to the same session logs a possible hitch or link interruption in red. A new session resets the chart and count. When both conditions occur together the tool records a single incident with both timings. **Frame** shows the maximum frame time in the sample. **Gap** measures the interval between received samples. The frame number marks the sample end.
+
+The panel retains the latest 128 incidents. Use **Filter log** for details including level, state and cumulative telemetry drops. **Save Log** includes hitch entries. A single sample can cover more than one slow frame. Loading, a debug capture or network trouble can all cause a gap.
+
+## Screenshots
+
+On PS3 build 1.03 or later, select **Screenshot** at the menu, in play or while paused. The browser downloads a timestamped PNG of the next rendered frame. Wait for a visible scene since a fade can produce a black frame. The button is disabled during loading, in simulation and with older builds.
+
+The renderer performs one synchronized readback, which can lengthen that frame. The background worker sends the pixels over the dedicated link to PC UDP 57172, in groups of 16 chunks with selective retries. PNG encoding runs on the PC. One full HD screenshot took about 4.4 seconds to arrive in the physical test. Capture needs no Target Manager connection.
+
+## Game commands
+
+Press `/` to focus the input. Pick a command from its autocomplete list or type it directly. Use the arrow keys for recent commands. Submit with Enter or **Send**.
+
+In a normal solo run on PS3 build 1.03 or later, choose **Enable cheats** or enter `/cheats 1`. **This disables achievements and score uploads for the rest of that run, including after saving and reloading.** Choose **Disable cheats** or enter `/cheats 0` to turn off the flag, god mode, Buddha mode and noclip. Changing this flag is unavailable in multiplayer, split screen, challenges, menus, cutscenes, transitions and while paused.
+
+| Availability | Commands |
+| --- | --- |
+| Menu or game | `/status` |
+| Menu, paused or playing on 1.04 or later | `/xmb` returns to XMB after confirmation. Save your progress first. |
+| Menu or game | `/showfps`, `/showgametimer`, `/nolightflicker`, `/hidestatusicons`, `/colorblind`, `/muteping` |
+| Menu or game, one decimal argument | `/fps 30` through `/fps 60`, `/fov 40` through `/fov 100`, `/crosshair 0` through `/crosshair 11` |
+| Active normal solo run, 1.03 or later | `/cheats 1`, `/cheats 0` |
+| Single player with cheats enabled | `/god`, `/buddha`, `/noclip`, `/heal`, `/mana` |
+| Single player or host with cheats enabled | `/levelup` |
+
+Cheats require active play and a living local character. The game enforces player and host restrictions. Numeric arguments require a single space and no leading zeros. Each submission gets an ID. Wait for the menu or gameplay before sending commands. The loading screen streams statistics, but commands expire after one second in the console queue. If no reply arrives in five seconds, the tool records a timeout and never resends automatically. A lost reply can still mean a toggle took effect. Check the game before trying again.

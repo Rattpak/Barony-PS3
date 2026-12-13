@@ -2,6 +2,7 @@
 #include "../commands.hpp"
 #include "../frame_reserve.hpp"
 #include "../fifo_arena.hpp"
+#include "../flip.hpp"
 #include "../tone.hpp"
 #include "../mesh.hpp"
 #include <climits>
@@ -14,7 +15,57 @@ int main()
 {
     using namespace barony::gpu;
     using namespace barony::gpu::detail;
+    for (unsigned flags=0;flags<8;++flags) {
+        FlipState f;
 #ifndef NDEBUG
+        f.enabled=flags&4;
+#endif
+        CHECK(!f.stream && !f.pending);
+        f.configure(flags&1,flags&2);
+        const bool split=(flags&3)==3 && f.enabled;
+        CHECK(f.stream==split);
+        const unsigned count=49152;
+        CHECK(f.first(count,0)==0 && f.first(count,1)+f.capacity(count)==count);
+        CHECK(!split || f.first(count,1)==f.capacity(count));
+        for (uint32_t serial : {0u,1u,UINT32_MAX-1,UINT32_MAX}) {
+            const auto label=FlipState::next(serial);
+            CHECK(label && label!=serial && !f.previous(serial,serial));
+            f.pending=true;
+            CHECK(!f.previous(0,label) && f.previous(label,label)==split);
+            CHECK(!f.previous(FlipState::next(label),label));
+            f.pending=false;
+        }
+    }
+    CHECK(FlipState::next(UINT32_MAX)==1 && FlipState::next(0)==1);
+    std::puts("PASS stream selection, disjoint ranges, unused textures and fence wrap");
+#ifndef NDEBUG
+    {
+        FlipState trial;
+        CHECK(trial.enabled && !trial.pending);
+        int64_t stamp=1000000;
+        for (unsigned delta : {0u,16683u,33367u,50050u,16683u,0u,500u}) {
+            trial.submit(stamp);
+            CHECK(trial.pending && trial.submitted==trial.completed+1);
+            trial.complete(stamp+200,stamp+350,stamp+delta,trial.completed+1);
+            CHECK(!trial.pending && trial.completed==trial.submitted);
+            stamp+=delta;
+        }
+        CHECK(trial.completed==7 && trial.single==2 && trial.doubled==1 &&
+              trial.longer==1 && trial.invalid==2 && trial.lastUs==stamp && trial.blanks==7);
+        CHECK(trial.waitUs==7*150 && trial.ageUs==7*350);
+        CHECK(trial.capacity(49152)==49152 && trial.first(49152,1)==0);
+        trial.configure(true,true);
+        CHECK(trial.capacity(49152)==24576 && trial.first(49152,0)==0 &&
+              trial.first(49152,1)==24576);
+        for (uint32_t serial : {1u,2u,UINT32_MAX}) {
+            CHECK(!trial.previous(serial,serial));
+            trial.submit(300);
+            CHECK(trial.previous(serial,serial) && !trial.previous(FlipState::next(serial),serial) &&
+                  !trial.previous(serial-1,serial));
+            trial.complete(310,320,stamp+=16683,8);
+        }
+        std::puts("PASS flip accounting, 60 Hz cadence and invalid samples");
+    }
     {
         const auto request = [](const char* data, size_t size, unsigned capacity = 6935) {
             auto* f = std::tmpfile();
@@ -110,7 +161,7 @@ int main()
         CHECK(commands.changes(s,screen,false,false,false,false)==(C::Shader|C::Sampler));
         CHECK(commands.changes(s,screen,false,false,false,true)==C::Sampler);
         s.texture=33;
-        CHECK(commands.changes(s,screen,false,false,false,false)==C::Sampler);
+        CHECK(commands.changes(s,screen,false,false,false,false)==(C::Sampler|C::KeepControls));
         CHECK(commands.changes(s,screen,true,false,false,false)==C::Shader);
         CHECK(commands.changes(s,screen,true,true,false,false)==C::Shader);
         CHECK(commands.changes(s,screen,true,true,true,false)==C::Shader);
@@ -140,12 +191,12 @@ int main()
             for(unsigned flags=0;flags<4;++flags) {
                 const bool reset=flags&1, dirty=flags&2;
                 C base, trial;
-                samplerTrial.enabled=false;
+                samplerState.enabled=false;
                 CHECK(change(base,a,false)==C::All);
                 if(reset) base.reset();
                 const unsigned normal=change(base,b,dirty);
                 CHECK(!(normal&C::KeepControls));
-                samplerTrial.enabled=true;
+                samplerState.enabled=true;
                 CHECK(change(trial,a,false)==C::All);
                 if(reset) trial.reset();
                 const unsigned fast=change(trial,b,dirty);
@@ -155,7 +206,7 @@ int main()
                 if(eligible) CHECK(normal==C::Sampler);
             }
         }
-        samplerTrial.enabled=false;
+        samplerState.enabled=true;
         std::puts("PASS 65536 sampler transitions against original command masks");
     }
 #endif

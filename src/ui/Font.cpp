@@ -7,6 +7,7 @@
 #endif
 #ifdef BARONY_PS3
 #include "platform/ps3/font.hpp"
+#include "platform/ps3/ui/lookup.hpp"
 #endif
 
 const char* Font::defaultFont = "lang/en.ttf#24";
@@ -98,13 +99,27 @@ int Font::height(bool withOutline) const {
 	}
 }
 
+#ifdef BARONY_PS3
+static barony::ui::Lookup<Font> hashed_fonts;
+#else
 static std::unordered_map<std::string, Font*> hashed_fonts;
+#endif
 static const int FONT_BUDGET = 50;
 
 Font* Font::get(const char* name) {
 	if (!name) {
 		return nullptr;
 	}
+#ifdef BARONY_PS3
+	// Widgets repeatedly request the same font by C string. Reuse the
+	// immutable resource name instead of allocating a string for each hit.
+	const auto hash = barony::ui::keyHash(name);
+	if (auto* cached = barony::ui::findCached(hashed_fonts, hash, name)) return cached;
+	if (hashed_fonts.size() > FONT_BUDGET) dumpCache();
+	auto* result = new Font(name);
+	hashed_fonts.emplace(hash, result);
+	return result;
+#else
 	Font* font = nullptr;
 	auto search = hashed_fonts.find(name);
 	if (search == hashed_fonts.end()) {
@@ -118,6 +133,7 @@ Font* Font::get(const char* name) {
 		font = search->second;
 	}
 	return font;
+#endif
 }
 
 void Font::dumpCache() {

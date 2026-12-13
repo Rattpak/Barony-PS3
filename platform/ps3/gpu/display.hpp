@@ -158,7 +158,6 @@ struct Display {
         if (unsigned(context->end - queueStart) <= words) return false;
         uint32_t tail = 0;
         if (gcmAddressToOffset(context->current, &tail) || tail <= queueOffset) return false;
-#ifndef NDEBUG
         if (arena::active) {
             const auto base = arena::effective(uintptr_t(memory.ioAddress));
             if (context!=gGcmContext || context->begin!=queueStart || queueOffset!=arena::offset ||
@@ -166,7 +165,6 @@ struct Display {
                     uintptr_t(queueStart)-base, tail, arena::effective(uintptr_t(context->end))-base))
                 return false;
         }
-#endif
         ++wraps;
 #ifdef BARONY_GPU_CHECK
         // The game already records these counters. Mixing buffered stdout

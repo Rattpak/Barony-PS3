@@ -1,4 +1,5 @@
 #include "src/ui/Image.hpp"
+#include "platform/ps3/ui/menu_warmup.hpp"
 #include "platform/ps3/ui/prompt.hpp"
 #include <rapidjson/document.h>
 #include <fstream>
@@ -67,15 +68,78 @@ int main(int, char** argv) {
     barony::ui::endFrame();
     const auto feedbackStart = stats;
     barony::ui::warmFeedback();
+    const auto warmed = stats;
+    constexpr auto feedbackCount = std::size(barony::ui::commonFeedback);
+    CHECK(warmed.residents == feedbackStart.residents + feedbackCount);
     for (const auto* path : barony::ui::commonFeedback) {
         auto* image = Image::get(path);
         CHECK(image && image->getSurf() && glIsTexture(image->getTexID()));
     }
-    const auto extraCpu = stats.cpu - feedbackStart.cpu;
-    const auto extraRsx = stats.rsx - feedbackStart.rsx;
-    CHECK(stats.residents == feedbackStart.residents + 26);
-    CHECK(extraCpu <= 512 * 1024 && extraRsx <= 512 * 1024 && !stats.denied);
-    std::printf("PASS feedback images=26 cpu=%u rsx_estimate=%u\n", unsigned(extraCpu), unsigned(extraRsx));
+    const auto extraCpu = warmed.cpu - feedbackStart.cpu;
+    const auto extraRsx = warmed.rsx - feedbackStart.rsx;
+    const auto readData = [root](const char* name, rapidjson::Document& doc) {
+        std::ifstream file(std::string(root) + "/data/" + name);
+        std::string data{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        return !doc.Parse(data.c_str()).HasParseError() && doc.IsObject();
+    };
+    rapidjson::Document hud, skills, effects;
+    CHECK(readData("HUD_settings.json", hud) && hud.HasMember("damage_indicators"));
+    CHECK(readData("skillsheet_entries.json", skills) && skills.HasMember("skill_background_icons"));
+    CHECK(readData("status_effects.json", effects) && effects.HasMember("effects"));
+    struct Footprint { std::size_t cpu = 0, rsx = 0; };
+    Footprint indicators, notices, grave;
+    // Recreate keys from runtime consumers, independently of the warmup list.
+    // A sampler mismatch allocates a second texture, even for the same file.
+    const auto cached = [&](const std::string& key, Footprint& group) {
+        auto* image = Image::get(key.c_str());
+        const auto* surf = image ? image->getSurf() : nullptr;
+        if (!surf || !glIsTexture(image->getTexID()) || stats.residents != warmed.residents ||
+                stats.reloads != warmed.reloads || stats.evictions != warmed.evictions ||
+                stats.cpu != warmed.cpu || stats.rsx != warmed.rsx || stats.denied) {
+            std::printf("FAIL feedback cache hit %s\n", key.c_str());
+            return false;
+        }
+        group.cpu += surf->pitch * surf->h;
+        group.rsx += barony::gpu::detail::storage(surf->w, surf->h, false).bytes;
+        return true;
+    };
+    for (const char* group : {"animation_on_damage", "animation_on_blocking"}) {
+        for (const auto& frame : hud["damage_indicators"][group].GetArray()) {
+            CHECK(cached(std::string(frame.GetString()) + "_3x.png", indicators));
+        }
+    }
+    for (const auto* corner : {"TL", "TR", "BL", "BR"}) {
+        CHECK(cached(std::string("*images/ui/Main Menus/Selector_") + corner + ".png", notices));
+    }
+    for (const auto* glyph : {pressed, released}) {
+        CHECK(cached(std::string("*") + glyph, notices));
+    }
+    const std::string hp = "*#images/ui/HUD/hpmpbars/HUD_Bars_HP";
+    for (const auto* part : {"Mid_0", "Bot_0", "End_F0"}) {
+        for (int frame = 1; frame <= 3; ++frame) {
+            CHECK(cached(hp + part + std::to_string(frame) + ".png", notices));
+        }
+    }
+    CHECK(cached(hp + "End_F04.png", notices));
+    CHECK(cached(effects["effects"]["EFF_BLEEDING"]["img_path"].GetString(), notices));
+    for (const auto* tier : {"default", "novice"}) {
+        CHECK(cached(skills["skill_background_icons"][tier].GetString(), notices));
+    }
+    CHECK(cached("*images/ui/HUD/HUD_SkillUp_BG_00.png", notices));
+    CHECK(cached("*images/ui/HUD/HUD_SkillUp_BG20_00.png", notices));
+    CHECK(notices.cpu == 110880 && notices.rsx == 125696);
+    std::printf("PASS selectors, Cross glyphs, damage flashes, bleed and skill backgrounds cpu=%u rsx_estimate=%u\n",
+        unsigned(notices.cpu), unsigned(notices.rsx));
+    for (const auto* path : {"*images/ui/GameOver/UI_GameOver_BG_02E.png",
+            "images/ui/GameOver/UI_GameOver_Button_Quit_02.png",
+            "images/ui/GameOver/UI_GameOver_Button_Lobby_02.png",
+            "images/ui/GameOver/UI_GameOver_Button_Restart_02.png"}) {
+        CHECK(cached(path, grave));
+    }
+    CHECK(grave.cpu == 718784 && grave.rsx == 736000);
+    CHECK(extraCpu - grave.cpu <= 512 * 1024 && extraRsx - grave.rsx <= 512 * 1024);
+    std::printf("PASS feedback images=%u cpu=%u rsx_estimate=%u, four gameover cache hits\n",
+        unsigned(feedbackCount), unsigned(extraCpu), unsigned(extraRsx));
     barony::ui::endFrame();
     // Keep one borrowed image pinned while clearing cold icons under pressure.
     const auto first = unique.begin();
@@ -100,6 +164,35 @@ int main(int, char** argv) {
     std::printf("PASS stable image handles evictions=%u reloads=%u\n", stats.evictions, stats.reloads);
     Image::dumpCache();
     CHECK(!stats.residents && !stats.cpu && !stats.rsx && !stats.names);
+    for (const auto* banner : {static_cast<const char*>(nullptr),
+            "*#images/ui/Main Menus/Banners/banner_holidays.png",
+            "*#images/ui/Main Menus/Banners/banner_halloween.png"}) {
+        barony::ui::MenuWarmup menu(banner);
+        CHECK(menu.count() == (banner ? 32 : 31));
+        for (unsigned i = 0; !menu.done(); ++i) {
+            menu.step();
+            CHECK(menu.ready() == i + 1 && stats.residents == i + 1);
+            barony::ui::endFrame();
+        }
+        CHECK(stats.cpu == (banner ? 1613836 : 1470348) && stats.rsx == (banner ? 1680192 : 1534272));
+        // The loading animation eventually exceeds the image pool. All menu
+        // keys must still hit the same uploaded textures after handoff.
+        const auto evictions = stats.evictions;
+        for (int i = 0; i < 36; ++i) {
+            menu.step();
+            const auto path = "images/ui/LoadingScreen/boulder" + std::to_string(i % 30) + ".png";
+            CHECK(Image::get(path.c_str())->getTexID());
+            barony::ui::endFrame();
+        }
+        CHECK(stats.evictions > evictions && !stats.denied);
+        const auto reloads = stats.reloads;
+        barony::ui::MenuWarmup again(banner);
+        while (!again.done()) again.step();
+        CHECK(again.ready() == menu.count() && stats.reloads == reloads);
+        std::printf("PASS menu textures=%u after 36 loading frames, no reloads\n", menu.count());
+        Image::dumpCache();
+        CHECK(!stats.residents && !stats.cpu && !stats.rsx && !stats.names);
+    }
     SDL_GL_DeleteContext(context);
     SDL_DestroyWindow(window);
     SDL_Quit();

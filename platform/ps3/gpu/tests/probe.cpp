@@ -1,8 +1,10 @@
 #include "../gpu.hpp"
 #include "../commands.hpp"
 #include "../mesh.hpp"
+#include "../indexed.hpp"
 #include "../eye.hpp"
 #include "../fifo_arena.hpp"
+#include "../flip.hpp"
 #include "../../picking/selection.hpp"
 #include "../../../../tools/ps3/picking/scene.hpp"
 #include <sys/process.h>
@@ -40,9 +42,7 @@ bool pixel(int x, int y, int r, int g, int b)
 unsigned backendWaits(){return stats().waits - detail::queueStats.wraps;}
 
 unsigned streamPasses() {
-#ifndef NDEBUG
     if (detail::arena::active) return 4;
-#endif
     return 1;
 }
 
@@ -152,7 +152,7 @@ int samplerCheck(Rect viewport) {
     State pass;
     pass.viewport=viewport;
     pass.scissorEnabled=true;
-    const auto before=detail::samplerTrial;
+    const auto before=detail::samplerState;
     const auto wraps=detail::queueStats.wraps;
     // All four filter/wrap combinations. Change one setting per band and
     // the descriptor on every column. Force at least one FIFO rollover.
@@ -171,7 +171,7 @@ int samplerCheck(Rect viewport) {
             CHECK(draw(pass,tile,6));
         }
     }
-    const auto& trial=detail::samplerTrial;
+    const auto& trial=detail::samplerState;
     CHECK(trial.descriptors-before.descriptors==2048 && trial.kept-before.kept==2032);
     CHECK(detail::queueStats.wraps>wraps);
     CHECK(readPixels(viewport,pixels[0][0],side*4));
@@ -231,6 +231,15 @@ void packQuad(const void *source,unsigned first,unsigned count,mesh::Vertex *out
     ++packed;
 }
 
+void packFaces(const void*,unsigned first,unsigned count,mesh::Vertex *out) {
+    // Degenerate faces until the final draw, so using the first base twice fails.
+    constexpr Vertex face[]={tl,br,tr,tl,bl,br};
+    for(unsigned i=0;i<count;++i) {
+        const auto &p=face[first+i<mesh::detail::elements ? 0 : i%6];
+        out[i]={(p.x+1)*.5f,(p.y+1)*.5f,p.z,1,1,.5f,0,1};
+    }
+}
+
 int meshCheck(Rect viewport) {
     State pass;
     pass.viewport=viewport;
@@ -267,6 +276,17 @@ int meshCheck(Rect viewport) {
     CHECK(mesh::stats().hits==1 && mesh::stats().misses==2 && mesh::stats().uploaded==384);
     CHECK(readPixels(viewport,pixels[0][0],side*4));
     CHECK(pixel(96,32,0,64,255));
+    if (mesh::detail::useIndices) {
+        mesh::Source faces{38,1,mesh::detail::elements+6,quad,packFaces};
+        CHECK(clear({},0xff07111b,true,true));
+        CHECK(mesh::draw(pass,faces,m,false)==mesh::Result::Drawn);
+        CHECK(mesh::stats().used==384+faces.count/6*4*sizeof(mesh::Vertex));
+        m.rows[0][3]=-1;
+        CHECK(mesh::draw(pass,src,m,false)==mesh::Result::Drawn);
+        CHECK(readPixels(viewport,pixels[0][0],side*4));
+        CHECK(pixel(16,96,0,64,255) && pixel(112,32,0,64,255) && pixel(80,96,0,64,255));
+        puts("BNY_INDEX fixture=PASS");
+    }
     CHECK(draw(pass,quad,6));
     CHECK(readPixels(viewport,pixels[0][0],side*4));
     CHECK(pixel(96,32,255,255,255));
@@ -362,7 +382,7 @@ int run()
     fflush(stdout);
     // Stream one triangle beyond the 49,152-vertex allocation. The tail is
     // the only visible triangle and must survive the mid-draw fence.
-    constexpr unsigned vertices = 49155;
+    const unsigned vertices = detail::flipState.capacity(49152)+3;
     auto *batch = static_cast<Vertex *>(malloc(vertices * sizeof(Vertex)));
     CHECK(batch);
     for (unsigned i = 0; i < vertices - 3; ++i) batch[i] = tl;
@@ -544,10 +564,75 @@ int run()
     if (const int line=appendCheck(updatePass.viewport)) return line;
     if (const int line=splitUidCheck()) return line;
 #ifndef NDEBUG
-    if (detail::samplerTrial.enabled) {
+    if (detail::samplerState.enabled) {
         if (const int line=samplerCheck(updatePass.viewport)) return line;
     }
-    if (detail::arena::active) {
+#endif
+    if (detail::flipState.enabled) {
+        // An updated/released sampled texture must remain protected while
+        // presentation is pending, even ahead of the next frame's first draw.
+        State sample;
+        sample.viewport=updatePass.viewport;
+        uint8_t color[4]={51,102,153,255};
+        sample.texture=upload(1,1,color,4);
+        const auto& flip=detail::flipState;
+        CHECK(sample.texture && draw(sample,quad,6));
+        CHECK(present() && flip.pending);
+        const auto before=backendWaits();
+        // An unreferenced allocation, including a recycled slot, has no
+        // last-use label. Updating or freeing it must not drain this flip.
+        const auto allocatedBefore=stats().textureBytes;
+        for (int i=0;i<2;++i) {
+            const auto fresh=upload(1,1,nullptr,0);
+            CHECK(fresh && update(fresh,{0,0,1,1},color,4));
+            release(fresh);
+            CHECK(flip.pending && stats().textureBytes==allocatedBefore && backendWaits()==before);
+        }
+        color[1]=23;
+        CHECK(update(sample.texture,{0,0,1,1},color,4));
+        CHECK(!flip.pending && backendWaits()==before+1);
+        CHECK(draw(sample,quad,6));
+        CHECK(readPixels(sample.viewport,pixels[0][0],side*4));
+        CHECK(pixel(32,32,51,23,153));
+        CHECK(draw(sample,quad,6) && present() && flip.pending);
+        const auto allocated=stats().textureBytes;
+        release(sample.texture);
+        CHECK(flip.pending && stats().textureBytes==allocated);
+        CHECK(clear({},0xff101820,true,true));
+        if (flip.stream) {
+            CHECK(flip.pending && stats().textureBytes==allocated);
+            CHECK(readPixels(sample.viewport,pixels[0][0],side*4));
+            CHECK(pixel(0,0,16,24,32));
+        }
+        CHECK(!flip.pending && stats().textureBytes<allocated);
+        puts("BNY_FLIP fixture=PASS");
+    }
+    if (detail::flipState.stream) {
+        State pass;
+        pass.viewport=updatePass.viewport;
+        const auto start=detail::queueStats.wraps;
+        const auto& flip=detail::flipState;
+        const auto prior=backendWaits();
+        for (unsigned i=0;i<64;++i) {
+            const uint8_t color[4]={uint8_t(2*i),uint8_t(255-i),91,255};
+            pass.texture=upload(1,1,color,4);
+            CHECK(pass.texture && clear({},0xff102030,true,true));
+            for(unsigned j=0;j<64;++j) CHECK(draw(pass,quad,6));
+            release(pass.texture);
+            const auto queued=stats().textureBytes;
+            CHECK(queued>0);
+            if (i%8==7 || i%8==0) {
+                CHECK(readPixels(pass.viewport,pixels[0][0],side*4));
+                CHECK(pixel(32,32,color[0],color[1],color[2]));
+                CHECK(!flip.pending && !stats().textureBytes);
+            }
+            CHECK(present() && flip.pending);
+            // Only previously queued releases are retired by present().
+            if (i%8>=2 && i%8<=6) CHECK(stats().textureBytes*2==queued);
+        }
+        CHECK(backendWaits()>prior && detail::queueStats.wraps>start);
+        puts("BNY_STREAM fixture=PASS frames=64");
+    } else if (detail::arena::active) {
         // With the larger frame reservation these commands must fit during
         // rendering and cause a rewind only after the flip has completed.
         State small;
@@ -555,6 +640,7 @@ int run()
         small.scissorEnabled=true;
         small.scissor={x,y,1,1};
         CHECK(present());
+        if (detail::flipState.enabled) CHECK(clear({},0xff101820,true,true));
         for (unsigned i=0; i<4; ++i) {
             const unsigned previous=detail::queueStats.wraps;
             CHECK(clear({},0xff101820,true,true));
@@ -563,12 +649,13 @@ int run()
             CHECK(pixel(0,0,255,255,255) && pixel(1,0,16,24,32));
             CHECK(detail::queueStats.wraps==previous);
             const unsigned before=backendWaits();
-            CHECK(present() && backendWaits()==before+1);
+            CHECK(present());
+            if (detail::flipState.enabled) CHECK(clear({},0xff101820,true,true));
+            CHECK(backendWaits()==before+1);
             CHECK(detail::queueStats.wraps==previous+1);
         }
         puts("BNY_ARENA fixture=PASS frames=4");
     }
-#endif
     CHECK(clear({}, 0xff101820, true, true));
     State bar;
     bar.scissorEnabled = true;

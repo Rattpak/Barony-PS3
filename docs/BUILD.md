@@ -34,13 +34,33 @@ The main output is `out/ps3/build/Release/barony.elf`, a stripped PowerPC execut
 - If the compiler runs short of memory, lower `JOBS`. Reuse the same build directory to resume.
 - The optional `Debug` configuration is intended for development and expects additional test infrastructure. Use `Release` for standalone data path selection.
 
+## Optional developer console
+
+The default build leaves the network command interface off. To include it, run one of these commands from the repository root.
+
+~~~bash
+BARONY_PS3_DEVTOOL=ON JOBS=4 bash tools/ps3/game-build.sh Release
+~~~
+
+~~~powershell
+wsl.exe -d BaronyPS3-Noble --exec env BARONY_PS3_DEVTOOL=ON bash tools/ps3/game-build.sh Release
+~~~
+
+The [PC dashboard](../tools/ps3/devtool/README.md) uses Python 3.10 or newer. Use a dedicated link with the PC at `10.1.1.1` and the PS3 at `10.1.1.2`. The game accepts unauthenticated UDP commands on this link. Keep it isolated. Rebuild without the environment variable to disable the interface again.
+
 ## Offline checks
 
 Run these in Linux or the WSL distribution. The Python suite includes synthetic data and gameplay fixtures. Some tests compile small C++ programs with GCC sanitizers.
 
 ~~~bash
 python3 -B -m unittest discover -s tools/ps3/validation -p 'test_*.py'
+python3 -B -m unittest discover -s tools/ps3/devtool -p 'test_*.py'
+python3 -B tools/ps3/validation/test_grave_action.py
+python3 -B platform/ps3/metrics/test_death.py
+python3 -B platform/ps3/metrics/test_cadence.py
 ~~~
+
+With the PS3 toolchain installed, run `bash tools/ps3/validation/test-storage.sh out/ps3/test-storage` to test save recovery, death and restart with simulated storage. It also links the PS3 test programs locally.
 
 See [Preparing your own data](PLAY.md) to build the separate Python utility and check your local installation.
 

@@ -23,6 +23,8 @@ struct Chunk {
 void worldCorners() {
     namespace atlas=ps3::tiles;
     namespace cache=barony::render::corners;
+    CHECK(!cache::bytes);
+    cache::builds=0;
     auto p=shader("worldShader");
     glUniform1i(p.uniform("uTextures"),2);
     glUniform1i(p.uniform("uLightmap"),1);
@@ -70,7 +72,8 @@ void worldCorners() {
         color(p,"uColorAdd",{.01f,.23f,.15f,0});
         glUniform1f(p.uniform("uFogDistance"),fog?1400:0);
         cache::hits=0;
-        std::vector<unsigned> times[2];
+        std::vector<unsigned> times[3];
+        unsigned reused[3]{};
         const unsigned frames=std::getenv("BENCHMARK_CORNERS")?80:10;
         for(unsigned frame=0;frame<frames;++frame) {
             atlas::selectFrame(frame%8);
@@ -81,8 +84,11 @@ void worldCorners() {
             matrix(p,"uView",view);
             matrix(p,"uProj",proj);
             std::vector<record::Draw> first;
-            for(unsigned trial=0;trial<2;++trial) {
-                cache::enabled=(frame+trial)%2;
+            for(unsigned trial=0;trial<3;++trial) {
+                const auto path=(frame+trial)%3;
+                cache::enabled=path!=0;
+                cache::indexed=path==2;
+                const auto before=cache::hits;
                 record::draws.clear();
                 const auto start=std::chrono::steady_clock::now();
                 for(auto& c:chunks) if(c.indices) {
@@ -90,18 +96,21 @@ void worldCorners() {
                     submit(c.indices);
                 }
                 const auto elapsed=std::chrono::steady_clock::now()-start;
-                times[cache::enabled].push_back(unsigned(
+                reused[path]+=cache::hits-before;
+                times[path].push_back(unsigned(
                     std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
                 if(!trial) first=record::draws;
                 else compare(first,record::draws);
             }
         }
-        CHECK(cache::hits>frames*vertices/2);
-        std::fprintf(stderr,"PASS world fog=%d vertices=%u reused=%u\n",fog,frames*vertices,cache::hits);
+        CHECK(reused[1]>frames*vertices/2 && reused[2]>=reused[1]);
+        CHECK(cache::bytes==vertices*2 && cache::builds==chunks.size());
+        std::fprintf(stderr,"PASS world fog=%d vertices=%u reused=%u indexed=%u bytes=%u\n",
+            fog,frames*vertices,reused[1],reused[2],cache::bytes);
         if(std::getenv("BENCHMARK_CORNERS")) {
             for(auto& t:times) std::sort(t.begin(),t.end());
-            std::fprintf(stderr,"World median us baseline=%u trial=%u\n",
-                         times[0][frames/2],times[1][frames/2]);
+            std::fprintf(stderr,"World median us baseline=%u hash=%u indexed=%u\n",
+                         times[0][frames/2],times[1][frames/2],times[2][frames/2]);
         }
     }
     // A duplicate position with a different color must miss even on the
@@ -115,7 +124,7 @@ void worldCorners() {
         rgb[3*i]=i%3==0 ? 0.f : 1.f;
         atlas::encode(i%16,i%2,(i/2)%2,uv[2*i],uv[2*i+1]);
     }
-    mesh(xyz,uv);
+    const auto vao=mesh(xyz,uv);
     attr(2,3,rgb);
     record::draws.clear();
     cache::enabled=false;
@@ -124,8 +133,61 @@ void worldCorners() {
     CHECK(reference.size()==2 && reference.back().vertices.size()==6);
     record::draws.clear();
     cache::enabled=true;
+    cache::indexed=true;
     glDrawArrays(GL_TRIANGLES,4,392);
     compare(reference,record::draws);
+    const auto used=cache::bytes;
+    const auto builds=cache::builds;
+    auto verify=[&]() {
+        record::draws.clear();
+        cache::enabled=false;
+        submit(396);
+        auto original=record::draws;
+        CHECK(original.size()==2 && original.back().vertices.size()==12);
+        record::draws.clear();
+        cache::enabled=true;
+        submit(396);
+        compare(original,record::draws);
+    };
+    cache::failAllocation=true;
+    verify();
+    cache::failAllocation=false;
+    verify();
+    CHECK(cache::bytes==used && cache::builds==builds);
+    // glBufferData can replace data with identical length in the same
+    // allocation. Attribute rebinding also invalidates corner identity.
+    glBufferData(GL_ARRAY_BUFFER,rgb.size()*sizeof(float),rgb.data(),GL_DYNAMIC_DRAW);
+    verify();
+    CHECK(cache::builds==builds+1 && cache::bytes==used+396*2);
+    rgb[3*4]=.33f;
+    glBufferData(GL_ARRAY_BUFFER,rgb.size()*sizeof(float),rgb.data(),GL_DYNAMIC_DRAW);
+    verify();
+    CHECK(cache::builds==builds+2);
+    xyz[3*5]=47;
+    attr(0,3,xyz);
+    verify();
+    CHECK(cache::builds==builds+3);
+    uv[2*6]=.125f;
+    attr(1,2,uv);
+    verify();
+    CHECK(cache::builds==builds+3);
+    glDeleteVertexArrays(1,&vao);
+    CHECK(cache::bytes==used);
+    {
+        // Exercise the global limit with many distinct VAOs.
+        std::array<cache::Plan,180> plans;
+        unsigned accepted=0;
+        const auto* pos=reinterpret_cast<const unsigned char*>(xyz.data());
+        const auto* colors=reinterpret_cast<const unsigned char*>(rgb.data());
+        for(auto& entry:plans) {
+            if(entry.get(396,pos,1,colors,2)) ++accepted;
+            CHECK(cache::bytes<=cache::budget);
+        }
+        CHECK(accepted && accepted<plans.size());
+        CHECK(cache::budget-cache::bytes<396*2);
+    }
+    CHECK(cache::bytes==used);
+    std::fprintf(stderr,"PASS world plan revision, UV, flush, allocation failure and quota\n");
     cache::enabled=false;
     atlas::animations.clear();
 }

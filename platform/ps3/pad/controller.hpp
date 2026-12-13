@@ -91,6 +91,7 @@ public:
     Port(const Port&) = delete;
     Port& operator=(const Port&) = delete;
     bool connected() const { return controller != nullptr; }
+    const State& previous() const { return last; }
     bool matches(SDL_GameController* other) const { return controller && controller == other; }
 
     bool attach() {

@@ -10,7 +10,7 @@ from summary import decode, require
 
 PASSES = {"w": "world", "v": "voxel", "s": "sprite", "ui": "other", "pick": "selection"}
 WIDTHS = dict(f=1, t=1, menu=1, **{name: 3 for name in PASSES},
-              model=2, light=3, peak=1, factor=1, cache=5, fifo=3)
+              model=2, light=3, peak=1, factor=1, cache=5, fifo=3, culled=2)
 
 
 def fields(line):
@@ -24,8 +24,12 @@ def fields(line):
         require(all(p.isascii() and p.isdigit() and int(p) < 2**32 for p in parts),
                 f"invalid draw counter {name!r}")
         row[name] = tuple(map(int, parts)) if len(parts) > 1 else int(value)
-    require(row.keys() | {"cache", "fifo"} == WIDTHS.keys() and row["menu"] in (0, 1),
+    require(row.keys() | {"cache", "fifo", "culled"} == WIDTHS.keys() and row["menu"] in (0, 1),
             "incomplete draw record")
+    if "culled" in row:
+        calls, vertices = row["culled"]
+        require("fifo" in row and bool(calls) == bool(vertices) and vertices % 6 == 0
+                and vertices >= 6 * calls, "invalid culled voxel counts")
     if "fifo" in row:
         _, wraps, wait = row["fifo"]
         require("cache" in row and (wraps or not wait), "invalid command queue counts")
@@ -55,6 +59,9 @@ def summarize(rows):
     if "fifo" in rows[0]:
         kicks, wraps, waits = zip(*(r["fifo"] for r in rows))
         report["fifo"] = dict(kicks=sum(kicks), wraps=sum(wraps), wait=timing(waits))
+    if "culled" in rows[0]:
+        calls, vertices = zip(*(r["culled"] for r in rows))
+        report["culled_voxels"] = dict(calls=sum(calls), vertices=sum(vertices))
     report["light"] = dict(peak=max(r["peak"] for r in rows)/1000,
                            final_camera_rgb=[v/1000 for v in rows[-1]["light"]],
                            final_multiplier=rows[-1]["factor"]/1000)
@@ -74,7 +81,7 @@ def match(lines, samples):
         last = r["f"]
         frame = samples[last-1]
         require(r["t"] == frame.tick, f"tick differs at frame {last}")
-        version = ("cache" in r, "fifo" in r)
+        version = ("cache" in r, "fifo" in r, "culled" in r)
         require(cached is None or cached == version, "mixed draw record versions")
         cached = version
         r["dt"] = frame.dt

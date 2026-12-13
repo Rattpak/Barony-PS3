@@ -54,6 +54,9 @@
 #include "ui/Button.hpp"
 #include "platform/ps3/game.hpp"
 #include "platform/ps3/audio/mixer.hpp"
+#ifdef BARONY_PS3_DEVTOOL
+#include "platform/ps3/dev/bridge.hpp"
+#endif
 #include "platform/ps3/pad/pad.hpp"
 #include "platform/ps3/storage/profile.hpp"
 #include "platform/ps3/storage/progress.hpp"
@@ -556,6 +559,11 @@ void TimerExperiments::State::resetPosition()
 void TimerExperiments::State::normalize(real_t min, real_t max)
 {
     real_t range = std::max(fabs(min), fabs(max));
+#ifdef BARONY_PS3
+    // fmod is the identity within one period. Most entities are already
+    // in that range and only need the subsequent negative-angle correction.
+    if (!(fabs(position) < range))
+#endif
     position = fmod(position, range);
 	while ( position >= max )
 	{
@@ -663,7 +671,14 @@ void TimerExperiments::updateClocks()
 		}
 	}
 
+#ifdef BARONY_PS3
+	// updateClocks runs on the main thread. Reuse storage, never entity
+	// pointers, across frames and map changes.
+	static std::vector<Entity*> entitiesToInterpolate;
+	entitiesToInterpolate.clear();
+#else
 	std::vector<Entity*> entitiesToInterpolate;
+#endif
 	for ( node_t* node = map.entities->first; node != nullptr; node = node->next )
 	{
 		Entity* entity = (Entity*)node->element;
@@ -749,7 +764,19 @@ void TimerExperiments::updateClocks()
 real_t TimerExperiments::lerpAngle(real_t angle1, real_t angle2, real_t alpha)
 {
 	real_t adiff = angle2 - angle1;
+#ifdef BARONY_PS3
+	// Preserve the order of the original operations, including the tie at
+	// pi. The usual input needs no library remainder calls: the inner
+	// dividend fits one revolution, the outer one lies in [2pi, 4pi).
+	constexpr double turn = 2 * PI;
+	const double delta = fabs(adiff) < turn ? adiff : fmod(adiff, turn);
+	const double shifted = 3 * PI + delta;
+	const double remainder = shifted >= turn && shifted < 2 * turn
+		? shifted - turn : fmod(shifted, turn);
+	return angle1 + alpha * (remainder - PI);
+#else
 	return angle1 + alpha * (fmod(3 * PI + fmod(adiff, 2 * PI), 2 * PI) - PI);
+#endif
 }
 
 std::string TimerExperiments::render(State state)
@@ -1728,6 +1755,11 @@ void gameLogic(void)
 			}
 
 			bool loadedNextLevel = false;
+#ifdef BARONY_PS3
+			// The common flame expiry path only removes its own list node.
+			// Remember the head so any prepend still triggers the normal rescan.
+			auto* passHead = map.entities->first;
+#endif
 #ifdef BARONY_PS3_DEBUG_PROFILE
             const bool measureEntities = ps3timing::sampleEntities(ticks);
             ps3timing::Pass pass;
@@ -1770,6 +1802,8 @@ void gameLogic(void)
 						// Skip per-entity gettimeofday calls when the monster profiler is off.
 						using EntityClock = std::chrono::high_resolution_clock;
 						const auto t = debugMonsterTimer ? EntityClock::now() : EntityClock::time_point{};
+						const bool flameExpires = entity->behavior == &actFlame && entity->skill[0] == 1
+							&& !gameloopFreezeEntities && !entitiesdeleted.first;
 #else
 						auto t = std::chrono::high_resolution_clock::now();
 #endif
@@ -1824,10 +1858,22 @@ void gameLogic(void)
 
 								entity->ranbehavior = true;
 							}
-#ifdef BARONY_PS3_DEBUG_PROFILE
-                            if (measureEntities) ++pass.restarts;
+#ifdef BARONY_PS3
+							// nextnode was saved before the callback. It can only
+							// be reused for an isolated deletion of this flame,
+							// with no new entities at the front of the list.
+							if (!(flameExpires && entitydeletedself && !entitiesdeleted.first->next
+								&& map.entities->first == passHead))
 #endif
-							nextnode = map.entities->first;
+							{
+#ifdef BARONY_PS3_DEBUG_PROFILE
+								if (measureEntities) ++pass.restarts;
+#endif
+								nextnode = map.entities->first;
+#ifdef BARONY_PS3
+								passHead = nextnode;
+#endif
+							}
 							list_FreeAll(&entitiesdeleted);
 						}
 						else
@@ -4466,7 +4512,12 @@ bool handleEvents(void)
 						}
 					}
 				}
+#ifdef BARONY_PS3
+				// A physical keyboard can send keys without an active text field.
+				if ( inputstr && SDL_IsTextInputActive() )
+#else
 				if ( SDL_IsTextInputActive() )
+#endif
 				{
 					const size_t length = strlen(inputstr);
 
@@ -5657,6 +5708,17 @@ bool frameRateLimit( Uint32 maxFrameRate, bool resetAccumulator, bool sleep )
 	Uint64 ticksPerSecond = SDL_GetPerformanceFrequency();
 	Uint64 ticksElapsed = gameTickCount - lastGameTickCount;
 	lastGameTickCount = gameTickCount;
+#ifdef BARONY_PS3
+	// Display::queueFlip already paces full-rate presentation with VSYNC.
+	// Sleeping after queueing it consumes the interval available to start
+	// the next simulation pass. Keep the clock boundary for packet budgets
+	// and leave lower user caps and non-resetting network probes intact.
+	if ( resetAccumulator && maxFrameRate >= 60 )
+	{
+		framerateAccumulatedTicks = 0;
+		return false;
+	}
+#endif
 	framerateAccumulatedTicks += ticksElapsed;
 
 	const float accumulatedSeconds = framerateAccumulatedTicks / (float)ticksPerSecond;
@@ -7188,6 +7250,9 @@ int main(int argc, char** argv)
 #ifdef BARONY_PS3_DEBUG_PROFILE
     if (barony::platform::scripted() && !HostScenario::begin()) return 2;
 #endif
+#ifdef BARONY_PS3_DEVTOOL
+    barony::dev::start();
+#endif
 #ifdef WINDOWS
 	SetUnhandledExceptionFilter(unhandled_handler);
 #ifdef _DEBUG
@@ -8303,6 +8368,22 @@ int main(int argc, char** argv)
 			// update screen
 #ifdef BARONY_PS3
             barony::audio::update(!intro && gamePaused && multiplayer == SINGLE);
+            barony::storage::Result deathResult;
+            if (barony::storage::pollDeath(deathResult)) {
+                if (deathResult != barony::storage::Result::ok) {
+                    printlog("[storage] death save deletion failed: %s", barony::storage::description(deathResult));
+                    if (!intro && clientnum >= 0 && clientnum < MAXPLAYERS)
+                        messagePlayer(clientnum, MESSAGE_MISC, "%s",
+                            "Could not delete the save. Restart or Quit to retry.");
+                }
+#ifdef BARONY_PS3_DEBUG_PROFILE
+                else printlog("[PS3] Death save verified at tick %u frame %u", unsigned(ticks),
+                    unsigned(barony::metrics::detail::recorder.frameNumber()));
+#endif
+            }
+#ifdef BARONY_PS3_DEVTOOL
+            if (!loading && initialized && mainloop) barony::dev::dispatch();
+#endif
 #endif
 #ifdef BARONY_PS3_DEBUG_PROFILE
             ps3timing::loop.work.beginSwap=ps3timing::Clock::now();

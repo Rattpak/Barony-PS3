@@ -2510,14 +2510,14 @@ void loadAllScores(const std::string& scoresfilename)
 
 -------------------------------------------------------------------------------*/
 
-int deleteSaveGame(int gametype, int saveIndex)
-{
 #ifdef BARONY_PS3
+static int deletePS3Save(int gametype, int saveIndex, bool death)
+{
 	// The PC legacy .dat and screenshot variants are never produced on PS3.
 	const auto name = setSaveGameFileName(gametype == SINGLE, SaveFileType::JSON, saveIndex);
 	char path[PATH_MAX] = "";
 	completePath(path, name.c_str(), outputdir);
-	const auto status = barony::storage::erase(path);
+	const auto status = death ? barony::storage::eraseOnDeath(path) : barony::storage::erase(path);
 	if (status == barony::storage::Result::ok) return 0;
 	printlog("[storage] delete '%s': %s", path, barony::storage::description(status));
 	if (!intro) {
@@ -2525,6 +2525,22 @@ int deleteSaveGame(int gametype, int saveIndex)
 			"Could not delete the save. Check your PS3 saved data.");
 	}
 	return -1;
+}
+#endif
+
+void deleteSaveOnDeath(int gametype)
+{
+#ifdef BARONY_PS3
+	deletePS3Save(gametype, savegameCurrentFileIndex, true);
+#else
+	deleteSaveGame(gametype);
+#endif
+}
+
+int deleteSaveGame(int gametype, int saveIndex)
+{
+#ifdef BARONY_PS3
+	return deletePS3Save(gametype, saveIndex, false);
 #else
 	char savefile[PATH_MAX] = "";
 	char path[PATH_MAX] = "";

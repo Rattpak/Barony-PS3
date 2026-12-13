@@ -38,7 +38,7 @@ Avoid overwriting any existing title or save. Development builds used internal s
 
 ## DualShock 3 controls
 
-These are the default bindings. After a controller reconnects, press Cross or Start to reclaim a player slot.
+These are the default bindings. After a controller reconnects, press Cross or Start to reclaim a player slot. Prompts use PlayStation buttons until you press a physical keyboard key. Using the controller again or disconnecting the keyboard restores PlayStation prompts.
 
 | Input | Action |
 | --- | --- |

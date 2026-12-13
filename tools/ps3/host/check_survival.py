@@ -11,10 +11,11 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
-def stages():
+def stages(native=False):
     return ["first_frame", "title", "menu", "lobby", "character", "start_map",
             "walk_start", "walk_ladder", "walk_floor", "survival_ready", "survival_learn",
             "survival_select", "survival_cast", "survival_hit", "survival_death",
+            *(["survival_gameover", "survival_settled"] if native else []),
             "survival_permadeath", "survival_restart", "quit_request"]
 
 
@@ -24,13 +25,15 @@ def captures():
 
 
 def verify(events, info, dex=False):
+    native = dex and info.get("scenario") == "nativedeath"
+    scenario = "nativedeath" if native else "survival" if dex else "new"
     for event in events:
-        require(event["run"] == info["run"] and event["scenario"] == ("survival" if dex else "new")
+        require(event["run"] == info["run"] and event["scenario"] == scenario
                 and event["build"] == info["build"] and event["seed"] == info["seed"],
                 "stale run identity")
         require(event["result"] == "PASS", event["milestone"])
     names = [e["milestone"] for e in events]
-    expected = stages() if dex else ["start"] + stages()
+    expected = stages(native) if dex else ["start"] + stages()
     extra = {"walk_switch", "walk_powered", "walk_door", "walk_open", "survival_attack", "survival_hurt"}
     require([name for name in names if name not in extra] == expected, f"unexpected steps {names}")
     data = {e["milestone"]: e for e in events}
@@ -59,7 +62,19 @@ def verify(events, info, dex=False):
             "missing incoming damage")
     require(deleted["tick"] > death["tick"] and deleted["input_count"] > death["input_count"],
             "no game-over interval")
-    require(all(e["slot_live"] == e["slot_disk"] == 0 for e in (death, deleted)), "slot retained")
+    if native:
+        opened, settled = data["survival_gameover"], data["survival_settled"]
+        require(all(e["slot_live"] == e["slot_disk"] == -1 for e in (death, opened, settled)),
+                "premature slot read")
+        require(0 <= opened["dp"] <= death["dp"] <= 1 and settled["dp"] == deleted["dp"] == 0,
+                "invalid death writer state")
+        require(hit["fr"] < death["fr"] < opened["fr"] < settled["fr"] == deleted["fr"] < restart["fr"]
+                and death["input_count"] < opened["input_count"] < settled["input_count"],
+                "missing gameover updates")
+        require(restart["sc"] > 0, "missing native death score")
+    else:
+        require(death["slot_live"] == death["slot_disk"] == 0, "slot retained at death")
+    require(deleted["slot_live"] == deleted["slot_disk"] == 0, "slot retained")
     require(restart["level"] == 0 and restart["player_hp"] > 0 and restart["tick"] < death["tick"]
             and restart["slot_live"] == restart["slot_disk"] == 1,
             "restart missing")
@@ -143,7 +158,7 @@ def decode_rows(rows, fields):
             if not match:
                 continue
             name = match[1]
-        elif name not in stages():
+        elif name not in stages(row["scenario"] == "nativedeath"):
             continue
         s = fields(row)
         event = dict(run=row["run"], scenario=row["scenario"], build=row["build"], seed=row["seed"],
@@ -159,6 +174,8 @@ def decode_rows(rows, fields):
                          samples=s["samples"], distance=s["dist"] / 10,
                          turns=s["turn"] / 100, largest_step=s["step"] / 100)
         if name.startswith("survival_"):
+            if row["scenario"] == "nativedeath":
+                event.update(fr=s["fr"], dp=s["dp"], sc=s["sc"])
             event.update(target_uid=s["tr"], before=s["b"], after=s["a"], target_distance=s["r"] / 100,
                          cast_uid=s["mi"], spell=s["sp"], initial_mp=s["mm"], current_mp=s["mp"],
                          player_hp=s["ph"], cause=s["c"], killer_uid=s["ku"], swing=s["sw"],
@@ -177,6 +194,18 @@ def check(folder, info, rows, fields):
     require(world["start_map"] == world["survival_restart"] == (0, 3999251325),
             "wrong original or restarted map")
     require(world["walk_floor"] == BASE_FLOORS.get(info["seed"]), "wrong generated dungeon")
+    if info.get("scenario") == "nativedeath":
+        names = [row["stage"] for row in rows]
+        require("capture" not in names[names.index("survival_hit"):names.index("survival_permadeath")],
+                "capture interrupted death interval")
+        data = {e["milestone"]: e for e in events}
+        death, opened, settled, deleted, restart = [data["survival_" + n] for n in
+            ("death", "gameover", "settled", "permadeath", "restart")]
+        print(f"PASS nativedeath seed {info['seed']} pending death/open {death['dp']}/{opened['dp']} "
+              f"death to open {opened['ms']-death['ms']} ms ({opened['fr']-death['fr']} frames) "
+              f"open to settled {settled['ms']-opened['ms']} ms "
+              f"cold checks {deleted['ms']-settled['ms']} ms score ticks {restart['sc']}")
+        return
     slots = read_banks(folder / "profile", 0)
     scores = read_banks(folder / "profile", 201)
     require(len(slots) == 2 and max(slots) == min(slots) + 1, "incomplete restart journal")

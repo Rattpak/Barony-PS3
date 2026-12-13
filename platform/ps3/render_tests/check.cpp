@@ -7,6 +7,7 @@
 #include "../gpu/surface_size.hpp"
 #include "../tiles/atlas.hpp"
 #include "src/engine/voxel_mesh.hpp"
+#include <limits>
 #ifdef BARONY_TEST_WORLD_CHUNKS
 #include "../world_corners.hpp"
 #include <cassert>
@@ -413,6 +414,8 @@ void world()
     std::puts("PASS world lightmap corners and interpolation, animation, fog factor and sky layers");
 }
 
+#include "voxel_clip.inc"
+
 void voxels()
 {
     struct Model {
@@ -482,6 +485,11 @@ void voxels()
     const float map[]{1,0,.5f,1, 0,1,0,1};
     texture(1);
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA32F,2,1,0,GL_RGBA,GL_FLOAT,map);
+    submit(36);
+    CHECK(native.calls==1 && !record::uploads); // fully outside, no light upload
+    Mat floorProjection=identity;
+    floorProjection[0]=floorProjection[5]=floorProjection[10]=1.f/32;
+    matrix(lit,"uProj",floorProjection);
     submit(36);
     CHECK(native.scene && native.calls==2 && native.state.linear && !native.state.repeat);
     CHECK(native.state.blend && native.revision==revision && record::uploads==1);
@@ -556,11 +564,21 @@ void voxels()
     glFrontFace(GL_CCW);
     matrix(p,"uModel",modelMatrix); matrix(p,"uView",identity); matrix(p,"uProj",identity);
     CHECK(query(1200,540,true)==0);
+    voxelClip(p,vao,modelMatrix);
+    auto shifted=modelMatrix;
+    shifted[12]=2;
+    matrix(p,"uModel",shifted);
+    const auto visible=native.calls;
+    submit(36);
+    CHECK(native.calls==visible);
     // Same model slot and quad count, larger width after replacement.
     const uint8_t expanded[]={0,0,0};
     model.sizex=3;
     model.data=expanded;
     CHECK(voxel::store.put(1,model) && voxel::lookup(vao).vertexCount()==36);
+    submit(36);
+    CHECK(native.calls==visible+1);
+    matrix(p,"uModel",modelMatrix);
     CHECK(query(1200,540,true)==1558 && query(1200,540,false)==1558);
     std::puts("PASS packed voxel picks vs individual triangles in 1080 split-view cases and slot reload");
     std::puts("PASS packed RSX transforms vs streamed vertices, light UVs, dither and revision");

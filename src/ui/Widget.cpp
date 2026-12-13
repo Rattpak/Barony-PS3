@@ -6,6 +6,9 @@
 #include "Image.hpp"
 #include "../player.hpp"
 #include "../input.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/pad/pad.hpp"
+#endif
 #include "../engine/audio/sound.hpp"
 #include "../mod_tools.hpp"
 
@@ -434,7 +437,12 @@ void Widget::drawPost(const SDL_Rect size,
 
 	// button prompts
 #ifndef EDITOR
-    if (!*cvar_hideGlyphs && !hideGlyphs && !Mods::isLoading && (inputs.hasController(owner) || !hideKeyboardGlyphs)) {
+    if (!*cvar_hideGlyphs && !hideGlyphs && !Mods::isLoading &&
+#ifdef BARONY_PS3
+        (!barony::pad::keyboardPrompts(owner) || !hideKeyboardGlyphs)) {
+#else
+        (inputs.hasController(owner) || !hideKeyboardGlyphs)) {
+#endif
         auto& actions = selectedWidget->getWidgetActions();
         auto action = actions.begin();
 

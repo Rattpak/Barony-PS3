@@ -17,6 +17,9 @@
 #endif
 #ifdef BARONY_PS3_CONTENT_INDEX
 #include "platform/ps3/content/index.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/ui/item_prefetch.hpp"
+#endif
 #endif
 
 #ifdef BARONY_SPINNER_TRIAL
@@ -113,8 +116,21 @@ void Image::loadPixels() {
 #ifdef BARONY_PS3_CONTENT_INDEX
 	barony::content::resolve(path);
 #endif
+#if defined(BARONY_PS3) && defined(BARONY_PS3_CONTENT_INDEX)
+	if (!std::strncmp(clippedName, "items/images/", 13)) {
+		const auto png = barony::ui::itemIcons.find(path.c_str());
+		if (png.data) {
+			if (auto* stream = SDL_RWFromConstMem(png.data, int(png.size)))
+				surf = IMG_Load_RW(stream, 1);
+		}
+	}
+	printlog("loading image '%s'...%s", path.c_str(), surf ? " prefetched" : "");
+	if (!surf) surf = IMG_Load(path.c_str());
+	if (!surf) {
+#else
 	printlog("loading image '%s'...", path.c_str());
 	if ((surf = IMG_Load(path.c_str())) == NULL) {
+#endif
 		printlog("failed to load image '%s'", path.c_str());
 #ifdef BARONY_PS3
 		missing = true;
@@ -657,6 +673,9 @@ Image* Image::get(const char* name) {
 }
 
 void Image::dumpCache() {
+#if defined(BARONY_PS3) && defined(BARONY_PS3_CONTENT_INDEX)
+	barony::ui::itemIcons.cancel();
+#endif
 #ifdef BARONY_SPINNER_TRIAL
 	if (spinners.live) spinnerReport();
 #endif

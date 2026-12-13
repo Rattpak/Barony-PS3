@@ -11,15 +11,19 @@
 #include "slots.hpp"
 #include "native_game.hpp"
 #include "progress.hpp"
+#include "startup.hpp"
 #ifdef BARONY_PS3_STORAGE_PROBE
 #include "probe.hpp"
 #include "probe_internal.hpp"
 #endif
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
+#include <atomic>
+#include <thread>
 
 using namespace barony::storage;
 namespace {
@@ -42,6 +46,7 @@ bool changedBeforeStore = false;
 bool moduleLoaded = false;
 u32 loadResult = 0;
 unsigned moduleLoads = 0;
+std::atomic<bool> delayTransfer{false}, transferEntered{false};
 #if defined(BARONY_PS3_STORAGE_PROBE) || defined(BARONY_NATIVE_GAME)
 unsigned writes = 0;
 bool existingEmpty = false;
@@ -51,6 +56,10 @@ s32 perform(bool save, const char* directory, sysSaveBufferSettings* buffer,
         sysSaveStatusCallback status, sysSaveFileCallback transfer, void* request) {
     ++calls;
     assert(moduleLoaded);
+    if (delayTransfer.load()) {
+        transferEntered.store(true);
+        while (delayTransfer.load()) std::this_thread::yield();
+    }
     if (reenter) {
         reenter = false;
         const auto file = std::string(profileRoot()) + "/config/config.json";
@@ -292,6 +301,39 @@ void checkCallbacks() {
     assert(game(true, true));
     assert(write(config.c_str(), bytes, 8) == Result::wrongOwner && disk == files);
     std::printf("PASS native gameplay fresh-only creation, marker, paired banks, cold reload, collisions calls=%u\n", calls);
+    const auto death = [](bool finish) {
+        const bool ok = nativeGame(finish, "nativedeath", first, 371970, report);
+        assert(event == std::string(finish ? "native_slot" : "native_profile") + (ok ? "" : "!"));
+        return ok;
+    };
+    // Only this run's fresh directory may be used, even with a matching marker.
+    assert(!death(false) && disk == files);
+    assert(!nativeGame(false, "nativedeath", second, 371970, report));
+    for (int stage = 0; stage < 4; ++stage) {
+        disk.clear();
+        parameters = {};
+        detail::discardCachedReads();
+        assert(death(false) && disk.empty());
+        assert(write(slot.c_str(), bytes, 10) == Result::ok);
+        assert(write(slot.c_str(), bytes, 11) == Result::ok);
+        if (stage >= 1) {
+            assert(eraseOnDeath(slot.c_str()) == Result::ok);
+            setWaitPump(nullptr);
+            Result result;
+            assert(!deathPending() && pollDeath(result) && result == Result::ok);
+            assert(disk.at("P000A.BIN") == disk.at("P000B.BIN"));
+            assert(disk.at("P000A.BIN").size() == detail::headerSize);
+        }
+        if (stage >= 2) {
+            assert(write(slot.c_str(), bytes, 12) == Result::ok);
+            // Damage only the older tombstone. The hot character is still good.
+            if (stage == 2) disk.at("P000A.BIN").back() ^= 1;
+        }
+        const auto beforeExit = calls;
+        assert(death(true) == (stage == 3) && calls == beforeExit + 1);
+    }
+    assert(evidence.find("origin=0123456789abcdef bytes=15307 generation=4 crc=") == 0);
+    std::puts("PASS native death fresh marker, cold shutdown requires restarted character beside verified tombstone");
 }
 #elif defined(BARONY_PS3_STORAGE_PROBE)
 namespace {
@@ -378,6 +420,15 @@ void checkCallbacks() {
 void checkCallbacks() {
     const auto path = std::string(profileRoot()) + "/savegames/savegame99_mp.baronysave";
     const auto config = std::string(profileRoot()) + "/config/config.json";
+    const auto tutorial = std::string(profileRoot()) + "/savegames/tutorial_scores.json";
+    const auto probe = []() {
+        const auto slot = std::string(profileRoot()) + "/savegames/savegame0.baronysave";
+        Bytes snapshot;
+        std::time_t stamp;
+        return mayContainSave(slot.c_str()) && read(slot.c_str(), snapshot, stamp) == Result::ok &&
+            snapshot == Bytes(15329, 62);
+    };
+    bool available = true;
     const Bytes value{'{','"','x','"',':','9','}'};
     Bytes data;
     std::time_t time = 0;
@@ -407,6 +458,8 @@ void checkCallbacks() {
     std::puts("PASS absent AutoLoad ends at status and only accepts expected callback error");
     for (int menu = 0; menu < 4; ++menu) assert(scanMenu() == 0);
     assert(calls == start + 1);
+    assert(primeContinue(tutorial.c_str(), probe) && takeContinue(available) && !available);
+    assert(!takeContinue(available) && calls == start + 1);
     std::puts("PASS 800 empty menu probes with one initial sysutil listing");
     freeKB = 20;
     assert(write(path.c_str(), value, 111) == Result::noSpace && disk.empty());
@@ -663,6 +716,19 @@ void checkCallbacks() {
     at = calls;
     assert(publishProgress(update, 922) == Result::ok && calls == at + 3 && transferred == count + 4);
     std::puts("PASS grouped transition 3 native calls, unchanged progress 1 load, changed key only");
+    detail::discardCachedReads();
+    at = calls;
+    assert(primeProgressReads() == Result::ok);
+    assert(read(items.c_str(), data, time) == Result::ok && data == update.items && time == 922);
+    assert(read(progress.c_str(), data, time) == Result::ok && data == update.unlocks && time == 920);
+    assert(read(achievements.c_str(), data, time) == Result::ok && data == update.achievements && time == 920);
+    assert(calls == at + 1);
+    cancelled = true;
+    assert(primeProgressReads() == Result::io);
+    cancelled = false;
+    at = calls;
+    assert(read(items.c_str(), data, time) == Result::ok && data == update.items && calls == at + 1);
+    std::puts("PASS one validated startup fetch for three progress documents and cold fallback");
     const auto previous = disk;
     update.items.assign(8192, 4);
     update.unlocks.assign(8192, 5);
@@ -714,6 +780,124 @@ void checkCallbacks() {
     for (const auto& [name, bytes] : unaffected)
         if (name.substr(0, 4) < "P203" || name.substr(0, 4) > "P206") assert(disk.at(name) == bytes);
     std::puts("PASS progress low space, short transfer, cancellation, stale owner, damaged readback, large and MP");
+    const Bytes savedCharacter(15329, 62);
+    assert(write(tutorial.c_str(), value, 989) == Result::ok);
+    assert(write(sp.c_str(), savedCharacter, 990) == Result::ok);
+    detail::discardCachedReads();
+    at = calls;
+    assert(primeContinue(tutorial.c_str(), probe));
+    assert(read(tutorial.c_str(), data, time) == Result::ok && data == value);
+    assert(takeContinue(available) && available && !takeContinue(available));
+    assert(calls == at + 1);
+    assert(primeContinue(tutorial.c_str(), [] { return false; }));
+    assert(takeContinue(available) && !available); // validator's result, never listing presence
+    assert(primeContinue(tutorial.c_str(), probe));
+    assert(erase(sp.c_str()) == Result::ok && !takeContinue(available));
+    assert(primeContinue(tutorial.c_str(), probe) && takeContinue(available) && !available);
+    assert(primeContinue(tutorial.c_str(), probe));
+    assert(write(sp.c_str(), savedCharacter, 991) == Result::ok && !takeContinue(available));
+    assert(primeContinue(tutorial.c_str(), probe));
+    assert(write(path.c_str(), value, 992) == Result::ok && !takeContinue(available));
+    cancelled = true;
+    assert(!primeContinue(tutorial.c_str(), probe) && !takeContinue(available));
+    cancelled = false;
+    assert(read(sp.c_str(), data, time) == Result::ok && data == savedCharacter);
+    assert(primeContinue(tutorial.c_str(), probe));
+    std::puts("PASS one-shot Play hint, shared tutorial read, validator, tombstone, SP/MP mutation and cancellation");
+    const Bytes source(3072, 91);
+    Bytes working = source;
+    assert(read(tutorial.c_str(), data, time) == Result::ok && data == value);
+    const auto tutorialTime = time;
+    detail::ReadCache::simulatedMs += detail::ReadCache::lifetimeMs + 1;
+    delayTransfer.store(true);
+    reenter = true;
+    at = calls;
+    {
+        TitleWrites scope;
+        assert(write(config.c_str(), working, 995) == Result::ok);
+        working.clear(); // Only the immutable snapshot may reach the worker.
+        assert(read(tutorial.c_str(), data, time) == Result::ok && data == value && time == tutorialTime);
+        assert(write(tutorial.c_str(), value, 996) == Result::ok);
+        assert(calls == at);
+    }
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!transferEntered.load() && std::chrono::steady_clock::now() < limit)
+        std::this_thread::yield();
+    assert(transferEntered.load());
+    // This must not join the paused writer or acquire its journal gate.
+    assert(takeContinue(available) && available && !takeContinue(available));
+    Result completed;
+    assert(!pollTitleWrites(completed));
+    delayTransfer.store(false);
+    assert(read(config.c_str(), data, time) == Result::ok && data == source && time == 995);
+    assert(!reenter && pollTitleWrites(completed) && completed == Result::ok);
+    assert(!pollTitleWrites(completed));
+    assert(read(tutorial.c_str(), data, time) == Result::ok && data == value && time == 996);
+    cancelSave = true;
+    {
+        TitleWrites scope;
+        assert(write(config.c_str(), value, 997) == Result::ok);
+    }
+    assert(drainTitleWrites() == Result::io);
+    cancelSave = false;
+    assert(read(config.c_str(), data, time) == Result::ok && data == source && time == 995);
+    {
+        TitleWrites scope;
+        assert(write(config.c_str(), value, 998) == Result::ok);
+    }
+    setWaitPump(nullptr);
+    assert(!pollTitleWrites(completed));
+    assert(read(config.c_str(), data, time) == Result::ok && data == value && time == 998);
+    std::puts("PASS asynchronous title capture, reentry, ordered reads, cancellation and exit drain");
+    assert(eraseOnDeath(config.c_str()) == Result::invalidPath && !deathPending());
+    assert(primeContinue(tutorial.c_str(), probe));
+    assert(!pollDeath(completed));
+    transferEntered.store(false);
+    delayTransfer.store(true);
+    // Bound the wait even if a regression accidentally joins the paused writer.
+    std::atomic<bool> timeout{false};
+    std::thread watchdog([&] {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (delayTransfer.load() && std::chrono::steady_clock::now() < end)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (delayTransfer.exchange(false)) timeout.store(true);
+    });
+    at = calls;
+    assert(eraseOnDeath(sp.c_str()) == Result::ok);
+    while (!transferEntered.load() && delayTransfer.load()) std::this_thread::yield();
+    assert(transferEntered.load() && deathPending() && !takeContinue(available));
+    assert(!pollDeath(completed) && !mayContainSave(sp.c_str()) && !exists(sp.c_str()));
+    assert(read(sp.c_str(), data, time) == Result::missing && data.empty() && !time);
+    assert(eraseOnDeath(sp.c_str()) == Result::ok && deathPending());
+    delayTransfer.store(false);
+    watchdog.join();
+    assert(!timeout.load());
+    // Restart can write immediately, before the main loop has polled completion.
+    assert(write(sp.c_str(), value, 999) == Result::ok && calls == at + 6);
+    assert(!deathPending() && pollDeath(completed) && completed == Result::ok && !pollDeath(completed));
+    assert(disk.at("P000A.BIN").size() == detail::headerSize);
+    assert(disk.at("P000B.BIN").size() == detail::headerSize + value.size());
+    assert(read(sp.c_str(), data, time) == Result::ok && data == value && time == 999);
+    assert(eraseOnDeath(sp.c_str()) == Result::ok && erase(sp.c_str()) == Result::ok);
+    assert(pollDeath(completed) && completed == Result::ok && calls == at + 9);
+    assert(disk.at("P000A.BIN") == disk.at("P000B.BIN") && !mayContainSave(sp.c_str()));
+    at = calls;
+    assert(eraseOnDeath(sp.c_str()) == Result::ok && erase(sp.c_str()) == Result::ok);
+    assert(!deathPending() && !pollDeath(completed) && calls == at);
+    const auto beforeCancel = disk;
+    cancelSave = true;
+    assert(eraseOnDeath(path.c_str()) == Result::ok);
+    setWaitPump(nullptr);
+    cancelSave = false;
+    assert(!deathPending() && pollDeath(completed) && completed == Result::io && !pollDeath(completed));
+    assert(disk == beforeCancel && mayContainSave(path.c_str()));
+    assert(read(path.c_str(), data, time) == Result::ok && data == value && time == 992);
+    assert(eraseOnDeath(path.c_str()) == Result::ok);
+    setWaitPump(nullptr);
+    assert(!deathPending() && pollDeath(completed) && completed == Result::ok && !pollDeath(completed));
+    assert(disk.at("P199A.BIN") == disk.at("P199B.BIN") && disk.at("P199A.BIN").size() == detail::headerSize);
+    assert(!mayContainSave(path.c_str()) && read(path.c_str(), data, time) == Result::missing);
+    std::puts("PASS nonblocking death checks, duplicate erase, ordered SP restart, MP cancellation, retry and exit drain");
     std::printf("PASS simulated sysutil savedata calls=%u\n", calls);
 }
 #endif

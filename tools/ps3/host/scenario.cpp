@@ -145,6 +145,11 @@ void log(const char* milestone, const char* result = "PASS") {
             milestone = "progress";
         }
         if (n>0 && n<int(sizeof state)) n+=survival.fields(state+n, sizeof state-n);
+#ifdef BARONY_NATIVE_GAME
+        if (survival.nativeDeath && n>0 && n<int(sizeof state))
+            n+=snprintf(state+n,sizeof state-n," fr=%u dp=%d sc=%u",
+                unsigned(barony::metrics::detail::recorder.frameNumber()),survival.pending,survival.scoreTime);
+#endif
     }
     if (soak.enabled && (!strncmp(milestone,"soak_",5) || !strcmp(milestone,"reload")) &&
         n>0 && n<int(sizeof state)) {
@@ -200,7 +205,8 @@ void log(const char* milestone, const char* result = "PASS") {
         if (soak.cycle && !soak.resume()) return;
     }
     if (battleCapture) barony::platform::captureNext(battleCapture);
-    if (survival.enabled && (!strcmp(milestone,"survival_cast") || !strcmp(milestone,"survival_hit") ||
+    if (survival.enabled && (!strcmp(milestone,"survival_cast") ||
+        (!survival.nativeDeath && !strcmp(milestone,"survival_hit")) ||
         !strcmp(milestone,"survival_permadeath") || !strcmp(milestone,"survival_restart")))
         barony::platform::captureNext(milestone);
     // A full diagnostic capture blocks this PPU for several seconds.
@@ -485,7 +491,11 @@ bool begin() {
     if (phase == "nativereload") phase = "reload";
     soak.configure(phase);
     actions.enabled = phase == "actions";
-    survival.enabled = phase == "survival";
+    survival.nativeDeath = phase == "nativedeath";
+#ifndef BARONY_NATIVE_GAME
+    if (survival.nativeDeath) return false;
+#endif
+    survival.enabled = phase == "survival" || survival.nativeDeath;
     walk.battle.enabled = phase == "battle";
     walk.expedition.enabled = phase == "detour" || phase == "citadel" || walk.battle.enabled;
     walk.enabled = phase == "walk" || phase == "journey" || survival.enabled || walk.expedition.enabled;

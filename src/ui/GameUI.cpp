@@ -30,6 +30,10 @@
 #include "../ui/MainMenu.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/ui/prompt.hpp"
+#ifdef BARONY_PS3_CONTENT_INDEX
+#include "platform/ps3/content/index.h"
+#include "platform/ps3/ui/item_prefetch.hpp"
+#endif
 #endif
 
 #include <assert.h>
@@ -10473,12 +10477,50 @@ const char* Player::HUD_t::getCrosshairPath()
 	}
 }
 
+#if defined(BARONY_PS3) && defined(BARONY_PS3_CONTENT_INDEX)
+static void prefetchFloorIcons(int player)
+{
+	auto& batch = barony::ui::itemIcons;
+	if (intro || loading || !map.entities || !batch.begin({mapseed, currentlevel, secretlevel})) return;
+
+	// Resolve the mount and exact filename here. The worker never touches
+	// game objects, PhysicsFS, SDL, the image cache, or the renderer.
+	for (auto* node = map.entities->first; node && !batch.full(); node = node->next) {
+		const auto* entity = static_cast<const Entity*>(node->element);
+		if (!entity || entity->behavior != &actItem || entity->itemContainer || entity->flags[INVISIBLE]) continue;
+		const int type = entity->skill[10];
+		if (type < 0 || type >= NUMITEMS || type == SPELL_ITEM || items[type].variations <= 0) continue;
+		if (multiplayer == CLIENT && !entity->itemReceivedDetailsFromServer) continue;
+		// Keep itemuids, inventory and RNG untouched. Only the appearance
+		// and type select the normal floor item's sprite.
+		Item item{};
+		item.type = static_cast<ItemType>(type);
+		item.appearance = static_cast<Uint32>(entity->skill[14]);
+		const auto icon = getItemSpritePath(player, item);
+		const char* key = icon.c_str() + std::strspn(icon.c_str(), "*#");
+		if (std::strncmp(key, "items/images/", 13)) continue;
+		const char* root = PHYSFS_getRealDir(key);
+		if (!root) continue;
+		char path[256];
+		const int n = std::snprintf(path, sizeof(path), "%s/%s", root, key);
+		std::uint32_t size;
+		if (n > 0 && n < int(sizeof(path)) && barony_lookup(path, path, sizeof(path), &size) == BARONY_FILE)
+			batch.add(path, size);
+	}
+	batch.start();
+}
+#endif
+
 void Player::HUD_t::updateWorldTooltipPrompts()
 {
 	if ( !hudFrame )
 	{
 		return;
 	}
+
+#if defined(BARONY_PS3) && defined(BARONY_PS3_CONTENT_INDEX)
+	prefetchFloorIcons(player.playernum);
+#endif
 
 	if ( !worldTooltipFrame )
 	{

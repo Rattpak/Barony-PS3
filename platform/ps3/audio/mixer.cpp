@@ -1,5 +1,5 @@
 #include "voice.hpp"
-#include "decoder.hpp"
+#include "clip.hpp"
 #include "music.hpp"
 #include "output.hpp"
 #include <sys/thread.h>
@@ -20,49 +20,58 @@ unsigned count;
 Gains gains;
 std::atomic<unsigned> running{0};
 std::atomic<const char*> desired{nullptr};
+std::atomic<const char*> themeDirectory{nullptr};
 sys_ppu_thread_t thread;
 unsigned errors, decoded, changes;
 struct Stream {
     Voice v;
     Decoder decoder;
-    unsigned cachedId=maxSounds, cachedFrames=0;
-    const char* track=nullptr;
+    unsigned cachedFrames=0;
+    Clip clip;
     void finish() {
         decoder.close();
         v.phase.store(Finishing);
     }
-    bool service(bool music) {
+    bool service(bool music, const char* theme) {
         auto phase=v.phase.load();
-        const auto next=music ? desired.load() : nullptr;
-        if (music && phase==Idle && next!=track) {
-            track=next;
-            if (!next || !v.claim()) return false;
+        if (!music && phase!=Requested && phase!=Playing) return false;
+        const Clip next{music ? desired.load() : paths[v.id], theme};
+        if (music && phase==Idle && !(next==clip)) {
+            if (!next.name || !v.claim()) return false;
             v.request(0,Music,.62f,.62f,false);
             phase=Requested;
         }
         if (phase!=Requested && phase!=Playing) return false;
-        if (music && track!=next) { finish(); return true; }
+        if (music && phase==Playing && !(clip==next)) { finish(); return true; }
         if (phase==Requested) {
             v.read.store(0);
             v.written.store(0);
-            if (!music && cachedFrames && cachedId==v.id) {
+            if (!music && cachedFrames && clip==next) {
                 v.written.store(cachedFrames);
                 v.phase.store(Finishing);
                 return true;
             }
             cachedFrames=0;
-            char file[768];
-            const int n=std::snprintf(file,sizeof file,"%s%s", directory, music?track:paths[v.id]);
-            if (n<1 || n>=int(sizeof file) || !decoder.open(file)) {
+            clip=next;
+            const char* prefix=clip.open(directory,decoder);
+            if (!prefix) {
                 ++errors;
                 v.phase.store(Idle);
                 return false;
             }
-            if (music) ++changes;
+            if (music) {
+                ++changes;
+#ifdef BARONY_PS3_DEBUG_PROFILE
+                char line[192];
+                std::snprintf(line,sizeof line,"BNY_MUSIC %s%s\n",prefix,clip.name);
+                barony::platform::log(line);
+#endif
+            }
         }
         auto w=v.written.load();
         auto available=w-v.read.load();
         if (available>Voice::capacity-2048) return false;
+        const auto* track=clip.name;
         const bool repeat=music && std::strcmp(track,"sound/Death.ogg")!=0 &&
             std::strcmp(track,"sound/ui/StoryMusicV3.ogg")!=0 && std::strcmp(track,"music/endgame.ogg")!=0;
         const unsigned n=decoder.read(v.pcm+(w&(Voice::capacity-1))*2,2048,repeat);
@@ -70,7 +79,7 @@ struct Stream {
         v.written.store(w);
         decoded+=n;
         if(n<2048) {
-            if(!music && w<=Voice::capacity) { cachedId=v.id; cachedFrames=w; }
+            if(!music && w<=Voice::capacity) cachedFrames=w;
             if (!w || repeat) ++errors;
             finish();
         } else if(phase==Requested) v.phase.store(Playing);
@@ -81,10 +90,11 @@ Stream song, fx[effects];
 
 void worker(void*) {
     while (running.load()) {
-        bool work=song.service(true);
+        const auto* theme=themeDirectory.load();
+        bool work=song.service(true,theme);
         for(auto& s:fx) {
             if (!running.load()) break;
-            work=s.service(false) || work;
+            work=s.service(false,theme) || work;
         }
         sysUsleep(work?100:2000);
     }
@@ -128,6 +138,7 @@ bool loadNames(const char* root) {
 bool start(const char* root) {
     if(running.load() || !loadNames(root) || !startOutput(render)) return false;
     char name[]="Barony Vorbis";
+    themeDirectory.store(currentAudioTheme());
     running.store(true);
     if(sysThreadCreate(&thread,worker,nullptr,1001,512*1024,THREAD_JOINABLE,name)) {
         running.store(false);
@@ -163,6 +174,7 @@ void update(bool paused) {
     const auto now=sysGetSystemTime();
     if(now-last>=250000) {
         last=now;
+        themeDirectory.store(currentAudioTheme());
         desired.store(chooseMusic());
     }
 }

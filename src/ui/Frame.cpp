@@ -387,15 +387,28 @@ void Frame::draw() const {
 	auto _actualSize = allowScrolling ? actualSize : SDL_Rect{0, 0, size.w, size.h};
 	std::vector<const Widget*> selectedWidgets;
 	std::vector<const Widget*> searchParents;
+#ifdef BARONY_PS3
+	selectedWidgets.reserve(MAXPLAYERS);
+	searchParents.reserve(MAXPLAYERS);
+	bool hasSelection = false;
+#endif
 	findSelectedWidgets(selectedWidgets);
 	for (auto widget : selectedWidgets) {
         if (widget) {
+#ifdef BARONY_PS3
+			hasSelection = true;
+#endif
             searchParents.push_back(widget->findSearchRoot());
         } else {
 			searchParents.push_back(nullptr);
 		}
 	}
 	Frame::draw(size, _actualSize, selectedWidgets);
+#ifdef BARONY_PS3
+	// All four drawPost implementations end in Widget::drawPost, which
+	// draws only selectors and prompts for a selected widget.
+	if (hasSelection)
+#endif
 	Frame::drawPost(size, _actualSize, selectedWidgets, searchParents);
 #if defined(BARONY_PS3) || defined(BARONY_HOST_SCENARIO)
 	if (this == gui) barony::pad::typing::draw();
@@ -500,6 +513,12 @@ void Frame::draw(SDL_Rect _size, SDL_Rect _actualSize, const std::vector<const W
 	if (disabled || invisible)
 		return;
 
+#ifdef BARONY_PS3
+	if (hollow && !drawCallback && !scrollbars && !bBlitChildrenToTexture && !bBlitDirty &&
+		frames.empty() && fields.empty() && buttons.empty() && sliders.empty() && images.empty() && list.empty())
+		return;
+#endif
+
 	const SDL_Rect viewport{0, 0, Frame::virtualScreenX, Frame::virtualScreenY};
 
 	// warning: overloading member variable!
@@ -521,7 +540,11 @@ void Frame::draw(SDL_Rect _size, SDL_Rect _actualSize, const std::vector<const W
 		return;
 
     int entrySize = this->entrySize;
-    if (entrySize <= 0) {
+    if (entrySize <= 0
+#ifdef BARONY_PS3
+		&& !list.empty()
+#endif
+	) {
 	    Font* _font = Font::get(font.c_str());
 	    if (_font == nullptr) {
 	        entrySize = 20;
@@ -573,7 +596,9 @@ void Frame::draw(SDL_Rect _size, SDL_Rect _actualSize, const std::vector<const W
 		}
 	}
 
-#if defined(NINTENDO)
+#if defined(BARONY_PS3)
+	// Both hover paths draw identical handles. No pointer reads needed.
+#elif defined(NINTENDO)
 	Sint32 mousex = (::fingerx / (float)xres) * (float)Frame::virtualScreenX;
 	Sint32 mousey = (::fingery / (float)yres) * (float)Frame::virtualScreenY;
 	Sint32 omousex = (::ofingerx / (float)xres) * (float)Frame::virtualScreenX;
@@ -620,10 +645,13 @@ void Frame::draw(SDL_Rect _size, SDL_Rect _actualSize, const std::vector<const W
 		handleRect.w = handleSize;
 		handleRect.h = sliderSize;
 
+#ifndef BARONY_PS3
 		if (rectContainsPoint(barRect, omousex, omousey)) {
 			// TODO highlight
 			white->drawColor(nullptr, handleRect, viewport, sliderColor);
-		} else {
+		} else
+#endif
+		{
 			white->drawColor(nullptr, handleRect, viewport, sliderColor);
 		}
 	}
@@ -652,10 +680,13 @@ void Frame::draw(SDL_Rect _size, SDL_Rect _actualSize, const std::vector<const W
 		handleRect.w = sliderSize;
 		handleRect.h = handleSize;
 
+#ifndef BARONY_PS3
 		if (rectContainsPoint(barRect, omousex, omousey)) {
 			// TODO highlight
 			white->drawColor(nullptr, handleRect, viewport, sliderColor);
-		} else {
+		} else
+#endif
+		{
 			white->drawColor(nullptr, handleRect, viewport, sliderColor);
 		}
 	}
@@ -736,10 +767,9 @@ void Frame::draw(SDL_Rect _size, SDL_Rect _actualSize, const std::vector<const W
 		drawImage(image, _size, scroll);
 	}
 
-	const bool mouseActive = isMouseActive(owner);
-
 	// draw list entries
 	if (list.size()) {
+		const bool mouseActive = isMouseActive(owner);
 		int listStart = std::min(std::max(0, scroll.y / entrySize), (int)list.size() - 1);
 		for (int i = listStart; i < list.size(); ++i) {
 			entry_t& entry = *list[i];
@@ -1056,6 +1086,11 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 	}
 
     int entrySize = this->entrySize;
+#ifdef BARONY_PS3
+	// Callbacks in child widgets may populate a previously empty list.
+	// Resolve the height on demand, including page steps on scrollbar clicks.
+	auto resolveEntrySize = [&]() {
+#endif
     if (entrySize <= 0) {
 	    Font* _font = Font::get(font.c_str());
 	    if (_font == nullptr) {
@@ -1065,6 +1100,11 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 		    entrySize += entrySize / 2;
 	    }
 	}
+
+#ifdef BARONY_PS3
+	};
+	if (!list.empty() || scrollbars) resolveEntrySize();
+#endif
 
 	SDL_Rect fullSize = _size;
 	fullSize.h += (actualSize.w > size.w) ? sliderSize : 0;
@@ -1084,8 +1124,14 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 	Sint32 mouseyrel = (::mouseyrel / (float)yres) * (float)Frame::virtualScreenY;
 #else
 	const int mouseowner = intro || gamePaused ? inputs.getPlayerIDAllowedKeyboard() : owner;
+#ifdef BARONY_PS3
+	// Only a drag already in progress uses current (rather than press) coordinates.
+	Sint32 mousex = draggingHSlider ? (inputs.getMouse(mouseowner, Inputs::X) / (float)xres) * (float)Frame::virtualScreenX : 0;
+	Sint32 mousey = draggingVSlider ? (inputs.getMouse(mouseowner, Inputs::Y) / (float)yres) * (float)Frame::virtualScreenY : 0;
+#else
 	Sint32 mousex = (inputs.getMouse(mouseowner, Inputs::X) / (float)xres) * (float)Frame::virtualScreenX;
 	Sint32 mousey = (inputs.getMouse(mouseowner, Inputs::Y) / (float)yres) * (float)Frame::virtualScreenY;
+#endif
 	Sint32 omousex = (inputs.getMouse(mouseowner, Inputs::OX) / (float)xres) * (float)Frame::virtualScreenX;
 	Sint32 omousey = (inputs.getMouse(mouseowner, Inputs::OY) / (float)yres) * (float)Frame::virtualScreenY;
 	//Sint32 mousexrel = (inputs.getMouse(mouseowner, Inputs::XREL) / (float)xres) * (float)Frame::virtualScreenX;
@@ -1297,6 +1343,10 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 	{
 		for (int i = (int)frames.size() - 1; i >= 0; --i) {
 			Frame* frame = frames[i];
+#ifdef BARONY_PS3
+			// Disabled children return the same usable flag and no tooltip.
+			if (frame->disabled) continue;
+#endif
 			result_t frameResult = frame->process(_size, actualSize, result.usable);
 			result.usable = frameResult.usable;
 			if (!frameResult.removed) {
@@ -1440,6 +1490,9 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 
 	// process (frame view) sliders
 	if (parent != nullptr && !hollow && usable && scrollbars) {
+#ifdef BARONY_PS3
+		if (clicked && entrySize <= 0) resolveEntrySize();
+#endif
 		// filler in between sliders
 		if (actualSize.w > size.w && actualSize.h > size.h) {
 			SDL_Rect sliderRect;
@@ -1593,6 +1646,9 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 
 	// process the frame's list entries
 	if (result.usable && list.size() > 0) {
+#ifdef BARONY_PS3
+		if (entrySize <= 0) resolveEntrySize();
+#endif
 		for (int i = 0; i < list.size(); ++i) {
 			entry_t* entry = list[i];
 			if (entry->suicide) {
@@ -1648,7 +1704,11 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 	}
 
 	// scroll with arrows or left stick
-    if (result.usable && allowScrolling && allowScrollBinds && scrollWithLeftControls) {
+    if (result.usable && allowScrolling && allowScrollBinds && scrollWithLeftControls
+#ifdef BARONY_PS3
+		&& (this->actualSize.w > size.w || this->actualSize.h > size.h)
+#endif
+	) {
         const auto selectedChild = findSelectedWidget(owner);
         const bool hasFocus = selected || selectedChild;
         if (hasFocus) {
@@ -2015,6 +2075,31 @@ Frame* Frame::findFrame(const char* name, const FrameSearchType frameSearchType)
 	else if ( frameSearchType == FRAME_SEARCH_BREADTH_FIRST )
 	{
 		int localNumberOfCalls = 0;
+#ifdef BARONY_PS3
+		// A direct child lookup needs no heap-backed traversal queue.
+		// Count the original end-of-children markers for diagnostics.
+		bool deeper = false;
+		for (auto frame : frames) {
+			if (frame->toBeDeleted) continue;
+			++numFindFrameCalls;
+			++localNumberOfCalls;
+			if (strcmp(frame->getName(), name) == 0) return frame;
+			deeper |= !frame->frames.empty();
+		}
+		++numFindFrameCalls;
+		if (!deeper) {
+			numFindFrameCalls += localNumberOfCalls;
+			return nullptr;
+		}
+		std::queue<Frame*> q;
+		for (auto frame : frames) {
+			if (frame->toBeDeleted) continue;
+			for (auto child : frame->frames) {
+				if (!child->toBeDeleted) q.push(child);
+			}
+			q.push(nullptr);
+		}
+#else
 		std::queue<Frame*> q;
 		for ( auto frame : frames )
 		{
@@ -2025,6 +2110,7 @@ Frame* Frame::findFrame(const char* name, const FrameSearchType frameSearchType)
 			q.push(frame);
 		}
 		q.push(nullptr);
+#endif
 
 		int currentDepth = 0;
 

@@ -22,9 +22,8 @@ inline Values product(const Values &a,const Values &b) {
         for(int k=0;k<4;++k) c[col*4+row]+=a[k*4+row]*b[col*4+k];
     return c;
 }
-inline gpu::mesh::Transform transform(const Program& program,bool textured) {
+inline gpu::mesh::Transform transform(const Program& program,bool textured,const Values& mvp) {
     const auto *u=program.u;
-    const auto mvp=product(u[Proj],product(u[View],u[Model]));
     gpu::mesh::Transform out;
     auto &c=out.rows;
     // The register block consists of row vectors. OpenGL uniforms are column-major.
@@ -49,7 +48,7 @@ inline gpu::mesh::Transform transform(const Program& program,bool textured) {
     return out;
 }
 inline gpu::mesh::Result draw(State state,const Program& p,const voxels::View& view,
-                              Texture *light,bool scene) {
+                              Texture *light,bool scene,const Values& mvp) {
     const auto *u=p.u;
     if(u[FogDistance][0]>0 && u[FogColor][3]!=0) return gpu::mesh::Result::Fallback;
     if(!p.bright) {
@@ -68,6 +67,6 @@ inline gpu::mesh::Result draw(State state,const Program& p,const voxels::View& v
         state.repeat=false;
     }
     const gpu::mesh::Source source{ctx.array,voxels::store.revision(),view.vertexCount(),&view,pack};
-    return gpu::mesh::draw(state,source,transform(p,!p.bright),scene);
+    return gpu::mesh::draw(state,source,transform(p,!p.bright,mvp),scene);
 }
 }

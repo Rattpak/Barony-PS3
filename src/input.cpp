@@ -1,5 +1,9 @@
 #include "main.hpp"
 #include "input.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/pad/pad.hpp"
+#include "platform/ps3/pad/prompts.hpp"
+#endif
 #ifdef BARONY_HOST_SCENARIO
 #include "tools/ps3/host/glyphs.hpp"
 #endif
@@ -14,6 +18,14 @@
 #include "ui/MainMenu.hpp"
 
 #include <algorithm>
+
+#ifdef BARONY_PS3
+// The default keyboard seat also exists before a controller has been assigned.
+// Only native keyboard reports may opt that seat into keyboard prompts.
+bool barony::pad::keyboardPrompts(int player) {
+    return keyboardActive() && (multiplayer != SINGLE || ::inputs.getPlayerIDAllowedKeyboard() == player);
+}
+#endif
 
 Input Input::inputs[MAXPLAYERS];
 
@@ -361,7 +373,7 @@ Input::ControllerType Input::getControllerType(int index) {
     return ControllerType::Xbox;
 #elif defined(BARONY_PS3)
     // The underlying SDL virtual device cannot identify the physical DS3.
-    return *cvar_forceGlyphs >= 0 ? (ControllerType)*cvar_forceGlyphs : ControllerType::PlayStation;
+    return ControllerType::PlayStation;
 #elif defined(NINTENDO)
     // nintendo switch joycons
     if (*cvar_forceGlyphs >= 0) {
@@ -408,14 +420,24 @@ Input::ControllerType Input::getControllerType(int index) {
 }
 
 const char* Input::getKeyboardGlyph(int index) {
+#ifdef BARONY_PS3
+    if (!barony::pad::keyboardPrompts(index)) return getControllerGlyph(index);
+#endif
     return "*#images/ui/Glyphs/G_Control_KBM_01.png";
 }
 
 const char* Input::getKeyboardGlyph() const {
+#ifdef BARONY_PS3
+    return getKeyboardGlyph(player);
+#else
     return "*#images/ui/Glyphs/G_Control_KBM_01.png";
+#endif
 }
 
 const char* Input::getControllerGlyph(int index) {
+#ifdef BARONY_PS3
+    if (barony::pad::keyboardPrompts(index)) return "*#images/ui/Glyphs/G_Control_KBM_01.png";
+#endif
     switch (getControllerType(index)) {
     default:
     case ControllerType::Xbox:
@@ -628,6 +650,17 @@ std::string Input::getGlyphPathForBinding(const char* binding, bool pressed) con
 		return "";
 	}
 #endif
+#ifdef BARONY_PS3
+    // The landing screen, unassigned lobby seats and reconnect prompt all
+    // need glyphs before an SDL controller owns the live bindings. Resolve
+    // the configured pad layout without assigning devices or rewriting keys.
+    if (!barony::pad::keyboardPrompts(player)) {
+        const auto& layout = multiplayer != SINGLE ? inputs[0] : *this;
+        auto button = barony::pad::promptButton(binding, layout.gamepad_bindings,
+            layout.gamepad_system_bindings, MainMenu::hiddenBinding);
+        return getGlyphPathForInput(button, pressed, ControllerType::PlayStation);
+    }
+#endif
 	return getGlyphPathForBinding(input(binding), pressed);
 }
 
@@ -706,7 +739,7 @@ void Input::bind(const char* binding, const char* input) {
 					(*b).second.type = binding_t::CONTROLLER_BUTTON;
 					return;
 				} else if (strcmp((const char*)(type + 6), "Back") == 0) {
-#if SDL_VERSION_ATLEAST(2,0,14)
+#if SDL_VERSION_ATLEAST(2,0,14) && !defined(BARONY_PS3)
 					(*b).second.padButton = getControllerType() == ControllerType::PlayStation ?
                         SDL_CONTROLLER_BUTTON_TOUCHPAD : SDL_CONTROLLER_BUTTON_BACK;
 #else
@@ -920,6 +953,16 @@ void Input::bind(const char* binding, const char* input) {
 }
 
 void Input::update() {
+#ifdef BARONY_PS3
+    // Keep both physical devices assigned. Switch maps only on an input
+    // source change, before looking up the current tick's held keys.
+    static bool keyboard[MAXPLAYERS]{};
+    const bool active = barony::pad::keyboardPrompts(player);
+    if (keyboard[player] != active) {
+        keyboard[player] = active;
+        if (multiplayer == SINGLE || player == 0) refresh();
+    }
+#endif
 	for (auto& pair : bindings) {
 		auto& binding = pair.second;
 		//const float oldAnalog = binding.analog;
@@ -1154,6 +1197,9 @@ Input::playerControlType_t Input::getPlayerControlType()
 		return inputs[0].getPlayerControlType();
 	}
 #ifndef EDITOR
+#ifdef BARONY_PS3
+    if (barony::pad::keyboardPrompts(player)) return Input::PLAYER_CONTROLLED_BY_KEYBOARD;
+#endif
 	if ( ::inputs.hasController(player) )
 	{
 		return Input::PLAYER_CONTROLLED_BY_CONTROLLER;

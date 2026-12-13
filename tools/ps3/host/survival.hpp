@@ -10,7 +10,11 @@
 #include <algorithm>
 #include <cmath>
 #ifdef BARONY_PS3_DEBUG_PROFILE
+#include "platform/ps3/storage/native_game.hpp"
 #include "platform/ps3/storage/device.hpp"
+#ifdef BARONY_NATIVE_GAME
+#include "rapidjson/document.h"
+#endif
 #else
 #include <fstream>
 #endif
@@ -25,6 +29,11 @@ struct Survival {
     const char* error = nullptr;
 
 #ifdef BARONY_PS3_DEBUG_PROFILE
+    bool nativeDeath = false;
+#ifdef BARONY_NATIVE_GAME
+    int pending = -1;
+    unsigned scoreTime = 0;
+#endif
     int fields(char* text, size_t size) const {
         return snprintf(text, size,
             " tr=%u b=%d a=%d r=%d mi=%u sp=%d mm=%d mp=%d ph=%d c=%d ku=%u"
@@ -68,6 +77,16 @@ struct Survival {
                     status.HP != status.MAXHP || status.MP != status.MAXMP)
                 return fail("restart_character");
             inspectSlot();
+#ifdef BARONY_NATIVE_GAME
+            if (nativeDeath) {
+                if (slot != 1 || disk != 1 || savegameCurrentFileIndex != 0) return fail("restart_no_save");
+                const auto save = getSaveGameInfo(true, 0);
+                if (save.dungeon_lvl != 0 || save.gamekey != uniqueGameKey || save.mapseed != mapseed ||
+                        save.players.empty() || save.players[0].stats.HP != status.HP)
+                    return fail("restart_old_save");
+                if (!readScore()) return fail("restart_score");
+            } else
+#endif
             if (slot && getSaveGameInfo(true, 0).dungeon_lvl != 0) return fail("restart_old_save");
             log("survival_restart");
             return Result::Complete;
@@ -79,19 +98,48 @@ struct Survival {
             if (!hurt || status.HP > 0) return fail("survival_death_hp");
             if (state == Phase::WaitDeath) {
                 if (actor) return input(pad);
-                inspectSlot();
-                if (slot || disk) return fail("permadeath_retained_save");
+#ifdef BARONY_NATIVE_GAME
+                if (nativeDeath) {
+                    // Measure first, without making any storage queries that
+                    // would force a cold read or join the writer.
+                    slot = disk = -1;
+                    pending = int(barony::storage::deathPending());
+                } else
+#endif
+                {
+                    inspectSlot();
+                    if (slot || disk) return fail("permadeath_retained_save");
+                }
                 set(Phase::Death);
                 log("survival_death");
             }
             auto gameover = gameUIFrame[0] ? gameUIFrame[0]->findFrame("gameover") : nullptr;
             auto window = gameover ? gameover->findFrame("window") : nullptr;
             auto button = window ? window->findButton("restart") : nullptr;
-            if (!button || !button->isSelected() || button->isDisabled() || age() < TICKS_PER_SECOND ||
+            if (!button || !button->isSelected() || button->isDisabled() ||
                     window->getSize().y < (gameover->getSize().h - window->getSize().h) / 2)
                 return input(pad);
-            inspectSlot();
-            if (slot || disk) return fail("permadeath_reappeared");
+#ifdef BARONY_NATIVE_GAME
+            if (nativeDeath) {
+                if (!captured) {
+                    pending = int(barony::storage::deathPending());
+                    if (!openedGameOver) {
+                        openedGameOver = true;
+                        log("survival_gameover");
+                        return input(pad);
+                    }
+                    if (pending) return input(pad);
+                    log("survival_settled");
+                    inspectSlot();
+                    if (slot || disk) return fail("permadeath_retained_save");
+                }
+            } else
+#endif
+            {
+                if (age() < TICKS_PER_SECOND) return input(pad);
+                inspectSlot();
+                if (slot || disk) return fail("permadeath_reappeared");
+            }
 #ifdef BARONY_PS3_DEBUG_PROFILE
             // Keep the window visible until the queued RSX capture finishes.
             if (!captured) {
@@ -188,6 +236,30 @@ private:
 #ifdef BARONY_PS3_DEBUG_PROFILE
     bool captured = false;
 #endif
+#ifdef BARONY_NATIVE_GAME
+    bool openedGameOver = false;
+    bool readScore() {
+        namespace storage = barony::storage;
+        storage::Bytes bytes;
+        std::time_t stamp = 0;
+        if (storage::detail::Journal{storage::detail::device()}.load(201,bytes,stamp) !=
+                storage::Result::ok || bytes.empty() || stamp <= 0) return false;
+        rapidjson::Document doc;
+        doc.Parse(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+        if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("scores_list")) return false;
+        const auto& list = doc["scores_list"];
+        if (!list.IsArray() || list.Size() != 1 || !list[0].IsObject()) return false;
+        const auto& s = list[0];
+        auto field = [&](const char* name,int value) {
+            return s.HasMember(name) && s[name].IsInt() && s[name].GetInt() == value;
+        };
+        if (!field("classnum", CLASS_WIZARD) || !field("dungeonlevel",1) || !field("victory",0) ||
+                !field("killer",1) || !field("HP",0) || !s.HasMember("completionTime") ||
+                !s["completionTime"].IsUint()) return false;
+        scoreTime = s["completionTime"].GetUint();
+        return scoreTime > 0;
+    }
+#endif
     double previousX = 0, previousY = 0, walked = 0, range = 0;
     Uint32 age() const { return ticks - since; }
     void set(Phase next) { state = next; since = ticks; }
@@ -201,6 +273,16 @@ private:
         std::time_t timestamp = 0;
         const auto result = barony::storage::read(name.c_str(), data, timestamp);
         disk = -1;
+#ifdef BARONY_NATIVE_GAME
+        if (nativeDeath) {
+            // saveGameExists above synchronizes with the writer. Compare the
+            // gameplay payload with an independent, CRC-checked device fetch.
+            Bytes cold;
+            std::time_t stamp = 0;
+            const auto found = detail::Journal{detail::device()}.load(0,cold,stamp);
+            if (result != found || cold != data || timestamp != stamp) return;
+        }
+#endif
         if (result == barony::storage::Result::ok && !data.empty()) disk = 1;
         if (result == barony::storage::Result::missing) {
             detail::Pair pair;

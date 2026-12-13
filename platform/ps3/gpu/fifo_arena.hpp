@@ -1,11 +1,10 @@
 #pragma once
-#ifndef NDEBUG
 #include <cstdint>
 
 namespace barony::gpu::detail::arena {
 
 // Relative to the start of the application's existing 1 MiB IO mapping.
-// Leave a 64 KiB gap on both sides of the experimental command buffer.
+// Leave a 64 KiB gap on both sides of the application command buffer.
 constexpr unsigned mapping = 0x100000, defaults = 0x40000, scratch = 0x80000;
 constexpr unsigned offset = 0x50000, bytes = 0x20000;
 constexpr unsigned words = bytes / 4, capacity = words - 4;
@@ -53,4 +52,3 @@ bool checkOffsets(Check check)
     return check(end) && check(scratch) && check(mapping-4);
 }
 } // namespace barony::gpu::detail::arena
-#endif

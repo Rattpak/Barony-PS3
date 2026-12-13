@@ -39,6 +39,8 @@
 #include "mod_tools.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/storage/progress.hpp"
+#include "platform/ps3/storage/startup.hpp"
+#include "platform/ps3/ui/menu_warmup.hpp"
 #endif
 #include "ui/LoadingScreen.hpp"
 #include "ui/GameUI.hpp"
@@ -57,6 +59,32 @@
 
 -------------------------------------------------------------------------------*/
 
+#ifdef BARONY_PS3
+// Keep all frame, input and system callbacks on the original thread. Only
+// run isolated document readers here, with no UI or GPU calls on the worker.
+static void readStartupDocuments(const char* name, void (*read)(),
+	barony::ui::MenuWarmup* menu = nullptr)
+{
+	const auto start = SDL_GetTicks();
+	std::atomic_bool finished{false};
+	auto job = barony_tasks::start([&finished, read]() {
+		struct Finish {
+			std::atomic_bool& flag;
+			~Finish() { flag.store(true, std::memory_order_release); }
+		} finish{finished};
+		read();
+	});
+	while (!finished.load(std::memory_order_acquire))
+	{
+		if (menu) menu->step();
+		doLoadingScreen();
+		barony_tasks::sleep_for(std::chrono::milliseconds(1));
+	}
+	job.get();
+	printlog("[startup] %s %u ms", name, unsigned(SDL_GetTicks() - start));
+}
+#endif
+
 void initGameDatafiles(bool moddedReload)
 {
 	for ( int i = 0; i < NUMITEMS && i < (NUM_ITEM_STRINGS - 2); ++i )
@@ -67,6 +95,9 @@ void initGameDatafiles(bool moddedReload)
 	ItemTooltips.readTooltipsFromFile();
 	ItemTooltips.readItemLocalizationsFromFile();
 	ItemTooltips.readBookLocalizationsFromFile();
+#ifdef BARONY_PS3
+	if (!moddedReload) doLoadingScreen();
+#endif
 	for ( int i = 0; i < MAXPLAYERS; ++i )
 	{
 		// set these to something silly clear the tooltip cache match
@@ -81,6 +112,9 @@ void initGameDatafiles(bool moddedReload)
 	FollowerRadialMenu::loadFollowerJSON();
 	CalloutRadialMenu::loadCalloutJSON();
 	MonsterData_t::loadMonsterDataJSON();
+#ifdef BARONY_PS3
+	if (!moddedReload) doLoadingScreen();
+#endif
 	ScriptTextParser.readAllScripts();
 	ShopkeeperConsumables_t::readFromFile();
 	EditorEntityData_t::readFromFile();
@@ -90,9 +124,15 @@ void initGameDatafiles(bool moddedReload)
 	StatueManager.readAllStatues();
 	GameModeManager_t::CurrentSession_t::SeededRun_t::readSeedNamesFromFile();
 	loadLights();
+#ifdef BARONY_PS3
+	if (!moddedReload) doLoadingScreen();
+#endif
 	for ( int c = 1; c < NUMMONSTERS; ++c )
 	{
 		EquipmentModelOffsets.readFromFile(monstertypename[c], c);
+#ifdef BARONY_PS3
+		if (!moddedReload && c % 6 == 0) doLoadingScreen();
+#endif
 	}
 	EquipmentModelOffsets.readBaseItemsFromFile();
 	setupSpells();
@@ -112,8 +152,20 @@ void initGameDatafiles(bool moddedReload)
 	Compendium_t::Events_t::readEventsTranslations();
 	if ( !moddedReload )
 	{
+#ifdef BARONY_PS3
+		updateLoadingScreen(91);
+		readStartupDocuments("compendium", []() {
+			// The regular parsers still read both files. Oversized records,
+			// errors and cache misses fall through to independent reads.
+			auto status = barony::storage::primeProgressReads();
+			if (status != barony::storage::Result::ok)
+				printlog("[startup] progress prefetch: %s", barony::storage::description(status));
+#endif
 		Compendium_t::readUnlocksSaveData();
 		Compendium_t::Events_t::loadItemsSaveData();
+#ifdef BARONY_PS3
+		});
+#endif
 	}
 	CompendiumEntries.readModelLimbsFromFile("monster");
 	CompendiumEntries.readModelLimbsFromFile("world");
@@ -389,19 +441,40 @@ int initGame()
 		doLoadingScreen();
 		barony_tasks::sleep_for(std::chrono::milliseconds(1));
 	}
+#ifndef BARONY_PS3
 	updateLoadingScreen(100);
 	doLoadingScreen();
 	barony_tasks::sleep_for(std::chrono::milliseconds(1));
 	doLoadingScreen();
 	barony_tasks::sleep_for(std::chrono::milliseconds(1));
 	destroyLoadingScreen();
+#endif
 
 	int result = loading_task.get();
 	if (result == 0)
 	{
 		bookParser_t.createBooks(false);
 		Text::dumpCache(); // createBooks makes some invalid Text() surfaces, this cleans them up for re-rendering.
+#ifdef BARONY_PS3
+		// Match the notification in createMainMenu. The title image itself
+		// still resolves through the normal, optionally disabled theme mount.
+		const char* banner = nullptr;
+		switch (getCurrentHoliday(true)) {
+			case HolidayTheme::THEME_XMAS: banner = "*#images/ui/Main Menus/Banners/banner_holidays.png"; break;
+			case HolidayTheme::THEME_HALLOWEEN: banner = "*#images/ui/Main Menus/Banners/banner_halloween.png"; break;
+			default: break;
+		}
+		barony::ui::MenuWarmup menu(banner);
+		readStartupDocuments("tutorial", []() {
+			const auto tutorial = std::string(outputdir) + gameModeManager.Tutorial.tutorialScoresFilename;
+			const bool ready = barony::storage::primeContinue(tutorial.c_str(), anySaveFileExists);
+			printlog("[startup] Continue hint ready=%u", unsigned(ready));
+			gameModeManager.Tutorial.init();
+		}, &menu);
+		updateLoadingScreen(99);
+#else
 		gameModeManager.Tutorial.init();
+#endif
 
 #if defined(BARONY_PS3) && !defined(EDITOR)
 		// Player inventory and spell tooltips select from the ordered .images
@@ -450,12 +523,32 @@ int initGame()
 		{
 			printlog("Failed to load interface resources.\n");
 			loading_done = true;
+#ifdef BARONY_PS3
+			destroyLoadingScreen();
+#endif
 			return -1;
 		}
 
 		loadAchievementData("/data/achievements.json");
 #ifdef LOCAL_ACHIEVEMENTS
+#ifdef BARONY_PS3
+		readStartupDocuments("achievements", []() { LocalAchievements.readFromFile(); }, &menu);
+#else
 		LocalAchievements.readFromFile();
+#endif
+#endif
+
+#ifdef BARONY_PS3
+		// Very short reads (e.g. debug profiles) may finish before the last
+		// texture. Keep the loading screen live through the remaining uploads.
+		const auto finishStart = SDL_GetTicks();
+		while (!menu.done()) {
+			menu.step();
+			doLoadingScreen();
+		}
+		menu.step();
+		printlog("[startup] menu images %u/%u, remaining work %u ms",
+			menu.ready(), menu.count(), unsigned(SDL_GetTicks() - finishStart));
 #endif
 
 #ifndef EDITOR
@@ -468,6 +561,11 @@ int initGame()
 #endif
 	}
 
+#ifdef BARONY_PS3
+	updateLoadingScreen(100);
+	doLoadingScreen();
+	destroyLoadingScreen();
+#endif
 	return result;
 }
 

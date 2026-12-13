@@ -20,7 +20,8 @@ if [[ ! -d "$psl" ]]; then
 fi
 [[ "$(git -C "$psl" rev-parse HEAD)" == "$rev" ]] || { echo "Expected PSL1GHT $rev in $psl" >&2; exit 1; }
 cmake -S tools/ps3/game -B "$dest" -G Ninja -DCMAKE_BUILD_TYPE="$cfg" \
-    -DCMAKE_TOOLCHAIN_FILE="$PWD/tools/ps3/game/ppu.cmake" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    -DCMAKE_TOOLCHAIN_FILE="$PWD/tools/ps3/game/ppu.cmake" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+    -DBARONY_PS3_DEVTOOL="${BARONY_PS3_DEVTOOL:-OFF}"
 ninja -C "$dest" -j "${JOBS:-4}" barony_ppu
 if grep -Eq '^[ ]+\.ctors\.65445 .*globals_io\.o' "$dest/barony.map"; then
     echo 'Unexpected priority-90 standard stream initializer' >&2

@@ -1,4 +1,7 @@
 #include "game.hpp"
+#ifdef BARONY_PS3_DEVTOOL
+#include "dev/bridge.hpp"
+#endif
 #ifdef BARONY_PS3_STORAGE_PROBE
 #include "storage/probe.hpp"
 #endif
@@ -33,6 +36,7 @@
 #endif
 #ifdef BARONY_NATIVE_GAME
 #include "storage/native_game.hpp"
+#include "storage/startup.hpp"
 #endif
 #if defined(BARONY_DEBUG_HDD) || defined(NDEBUG)
 #include "content/game_data.hpp"
@@ -132,7 +136,7 @@ unsigned testSeed(){
 bool scripted(){
     const auto name=testName();
     return !std::strcmp(name,"floor") || !std::strcmp(name,"reload")
-        || !std::strcmp(name,"nativesave") || !std::strcmp(name,"nativereload")
+        || !std::strcmp(name,"nativedeath") || !std::strcmp(name,"nativesave") || !std::strcmp(name,"nativereload")
         || !std::strcmp(name,"split") || !std::strcmp(name,"splitreload")
         || !std::strcmp(name,"quiet") || !std::strcmp(name,"tour")
         || !std::strcmp(name,"journey") || !std::strcmp(name,"walk") || !std::strcmp(name,"actions")
@@ -204,7 +208,13 @@ bool present(){
         captureStage=nullptr;
     }
 #endif
+#ifdef BARONY_PS3_DEVTOOL
+    if(initialized && !loading) dev::beforePresent();
+#endif
     const bool ok=gpu::present();
+#ifdef BARONY_PS3_DEVTOOL
+    if (ok) dev::frame();
+#endif
 #ifdef BARONY_RUN
     if(ok) {
         using metrics::Phase;
@@ -380,6 +390,14 @@ static unsigned readFrames=0,writeFrames=0;
 #endif
 static void profileWait(bool writing) {
     if(quit || failed || !gpu::betweenFrames()) return;
+#ifdef BARONY_NATIVE_GAME
+    if (!std::strcmp(testName(), "nativedeath")) {
+        char line[112];
+        std::snprintf(line, sizeof line, "BNY_WAIT frame=%u tick=%u write=%d\n",
+                      frames, unsigned(ticks), int(writing));
+        tty(line);
+    }
+#endif
     const int scale=gpu::width()>=1280?3:2;
     const int unit=6*scale, x=gpu::width()/2, y=gpu::height()/2;
     const char* label=writing?"SAVING PROFILE":"READING PROFILE";
@@ -470,7 +488,9 @@ int run(int argc,char** argv) {
 #elif defined(BARONY_NATIVE_GAME)
             if (storage::nativeGame(false, testName(), RUN_ID, TEST_SEED, milestone)) {
                 code=baronyGame(argc,argv);
-                if (!storage::nativeGame(true, testName(), RUN_ID, TEST_SEED, milestone)) code=1;
+                // No writer may overlap the independent cold shutdown check.
+                if (storage::drainTitleWrites() != storage::Result::ok ||
+                    !storage::nativeGame(true, testName(), RUN_ID, TEST_SEED, milestone)) code=1;
             }
 #else
             code=validationOnly?0:baronyGame(argc,argv);
@@ -484,6 +504,9 @@ int run(int argc,char** argv) {
             dataScreen("BARONY   CHECK GAME DATA",reason);
             for(int i=0;i<600 && !quit;++i){sysUtilCheckCallback();sysUsleep(16667);}
         }
+#ifdef BARONY_PS3_DEVTOOL
+        dev::stop();
+#endif
         content::resetIndex();
         }
 #endif

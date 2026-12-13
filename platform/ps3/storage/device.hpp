@@ -25,7 +25,7 @@ struct ProgressRecord {
 };
 using ProgressGroup = std::array<ProgressRecord, 3>;
 #ifdef BARONY_NATIVE_GAME
-Result inspectNativeSlot(const Pair& pair, char* detail, std::size_t capacity);
+Result inspectNativeSlot(const Pair& pair, char* detail, std::size_t capacity, bool restarted);
 #endif
 
 struct Device {
@@ -37,10 +37,23 @@ struct Device {
     virtual Result store(Key key, unsigned bank, const Bytes& record, bool mirror) = 0;
     // Only the native service supports grouped publication.
     virtual Result progress(ProgressGroup&, bool) { return Result::invalidPath; }
+    // Optional startup read. Never used by a write or its verification.
+    virtual Result play(ProgressRecord&, ProgressRecord&) { return Result::invalidPath; }
 };
 Device& device();
 // Only called while a serialized storage operation owns the device.
 void discardCachedReads() noexcept;
+// Called only inside the serialized profile gate.
+#if (defined(BARONY_PS3) || defined(BARONY_SAVEDATA_TEST)) && \
+    (!defined(BARONY_PS3_DEBUG_PROFILE) || defined(BARONY_NATIVE_GAME)) && !defined(BARONY_PS3_STORAGE_PROBE)
+bool foregroundThread() noexcept;
+bool startProfileWorker(void (*work)()) noexcept;
+bool joinProfileWorker() noexcept;
+#else
+inline bool foregroundThread() noexcept { return false; }
+inline bool startProfileWorker(void (*)()) noexcept { return false; }
+inline bool joinProfileWorker() noexcept { return true; }
+#endif
 
 struct Journal {
     Device& media;

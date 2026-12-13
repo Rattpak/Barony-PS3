@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Barony · PS3 developer console</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/dashboard.css">
+  <script defer src="/dashboard.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap top">
+      <div class="brand">
+        <h1>Barony</h1>
+        <span>PS3 developer console</span>
+      </div>
+      <div class="toolbar">
+        <span id="captureStatus" role="status"></span>
+        <span id="demo" hidden>Simulation</span>
+        <div id="connection" role="status"><span id="status">Waiting</span></div>
+        <button id="screenshot" type="button" disabled>Screenshot</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <div id="notice" hidden role="alert"></div>
+    <section class="scene" aria-label="Current session">
+      <div class="location">
+        <div class="eyebrow" id="level">Game session</div>
+        <div class="mapline"><h2 id="map">Awaiting telemetry</h2><span id="state" hidden></span></div>
+      </div>
+      <div class="context">
+        <div><label>Seed</label><b id="seed">—</b></div>
+        <div><label>Frame</label><b id="frame">—</b></div>
+        <div><label>Ticks</label><b id="ticks">—</b></div>
+        <div><label>HP</label><b id="hp">—</b></div>
+        <div><label>MP</label><b id="mp">—</b></div>
+      </div>
+    </section>
+    <div class="dashboard">
+      <section class="panel chart">
+        <div class="head">
+          <h2>Frame rate</h2>
+          <div class="switch" id="duration" aria-label="Chart interval" role="group">
+            <button type="button" aria-pressed="false">15s</button>
+            <button type="button" aria-pressed="true">30s</button>
+            <button type="button" aria-pressed="false">60s</button>
+          </div>
+        </div>
+        <div class="stats">
+          <div class="rate"><strong id="fps">—</strong> FPS</div>
+          <div><label>Avg frame</label><b id="ms">—</b></div>
+          <div><label>Slowest</label><b id="max_ms">—</b></div>
+          <div><label>Range <span id="window">30s</span></label><b id="range">—</b></div>
+        </div>
+        <div class="plot"><canvas id="chart" aria-label="Recent FPS values"></canvas></div>
+      </section>
+      <section class="panel hardware">
+        <div class="head"><h2>Hardware</h2><span id="spu" title="Jobs reported by Barony. This does not measure SPU utilization.">SPU jobs —</span></div>
+        <div class="memory">
+          <label for="xdr">XDR memory<span id="xdr_txt">—</span></label>
+          <progress max="1" value="0" id="xdr"></progress>
+          <label for="rsx">RSX memory<span id="rsx_txt">—</span></label>
+          <progress max="1" value="0" id="rsx"></progress>
+        </div>
+        <div class="gpu">
+          <div><label>Draws / frame</label><b id="draws">—</b></div>
+          <div><label>Triangles / frame</label><b id="triangles">—</b></div>
+          <div><label>Uploads / frame</label><b id="uploads">—</b></div>
+          <div><label>Waits / frame</label><b id="waits">—</b></div>
+          <div><label>Wait / frame</label><b id="wait">—</b></div>
+          <div><label>Textures</label><b id="textures">—</b></div>
+        </div>
+      </section>
+      <section class="panel logs">
+        <div class="head">
+          <h2>Live log</h2>
+          <div class="filters">
+            <div class="search"><input id="filter" type="search" placeholder="Filter log" aria-label="Filter log"></div>
+            <select id="category" aria-label="Event category">
+              <option value="all">All events</option><option value="game">Game</option>
+              <option value="commands">Commands</option><option value="errors">Warnings &amp; errors</option>
+              <option value="hitch">Hitches</option><option value="system">System</option>
+            </select>
+            <button type="button" id="freeze" title="Pause the log view" aria-label="Pause log" aria-pressed="false">Pause</button>
+          </div>
+          <a class="button" id="save" href="/api/log" download="barony-ps3.log" title="Save up to 5,000 recent events, including filtered and paused entries">Save Log</a>
+        </div>
+        <div id="entries" role="region" aria-label="Log events" tabindex="0"></div>
+        <div class="logfoot">
+          <span id="count">0 events</span>
+          <span id="tracking">Following</span>
+          <button type="button" id="follow" hidden>Jump to latest ↓</button>
+          <span id="drops">Drops —</span>
+        </div>
+      </section>
+      <section class="panel controls">
+        <div class="head"><h2>Command</h2><button type="button" id="cheats" disabled>Cheats off</button></div>
+        <form id="control">
+          <div class="command">
+            <input id="cmd" aria-label="Barony command" placeholder="/status" autocapitalize="off" spellcheck="false" maxlength="96" autocomplete="off" list="commands">
+            <datalist id="commands"></datalist>
+            <button type="submit" id="send" disabled>Send</button>
+          </div>
+          <div id="hint" aria-live="polite"></div>
+        </form>
+        <div id="outcome" role="status"></div>
+        <div class="incidents">
+          <div class="incident-head">
+            <h2>Hitches <span id="hitchCount">0</span></h2>
+            <button type="button" id="showHitches">Filter log</button>
+          </div>
+          <div id="hitches" aria-label="Recent hitch events" tabindex="0"></div>
+        </div>
+      </section>
+    </div>
+    <footer>
+      <span id="route">10.1.1.1:57169 → 10.1.1.2:57168</span>
+      <span id="build"></span>
+      <span id="session"></span>
+      <span id="freshness"></span>
+    </footer>
+  </main>
+</body>
+</html>

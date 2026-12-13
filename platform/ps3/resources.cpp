@@ -137,14 +137,16 @@ void glBindBuffer(GLenum type,GLuint id){
 void glBufferData(GLenum type,GLsizeiptr size,const void* src,GLenum){
     auto id=buffer(type);
     if(!id||size<0) {fail(GL_INVALID_VALUE);return;}
-    auto& bytes=ctx.buffers[id];
+    auto& data=ctx.buffers[id];
+    auto& bytes=data.bytes;
     bytes.resize(size);
     if(src && size) std::memcpy(bytes.data(),src,size);
+    data.version=++ctx.bufferVersion;
 }
 void* glMapBuffer(GLenum type,GLenum access) {
     unsigned id=buffer(type);
     if(!id || access!=GL_READ_ONLY) {fail(GL_INVALID_OPERATION);return nullptr;}
-    return ctx.buffers[id].data();
+    return ctx.buffers[id].bytes.data();
 }
 GLboolean glUnmapBuffer(GLenum type){return buffer(type)!=0;}
 void glDeleteBuffers(GLsizei n,const GLuint* ids){
@@ -299,11 +301,13 @@ void glReadPixels(GLint x,GLint y,GLsizei w,GLsizei h,GLenum fmt,GLenum kind,voi
         fail(GL_INVALID_VALUE);return;
     }
     if(ctx.pack) {
-        auto& buffer=ctx.buffers[ctx.pack];
+        auto& data=ctx.buffers[ctx.pack];
+        auto& buffer=data.bytes;
         const size_t offset=reinterpret_cast<uintptr_t>(ptr);
         if(offset>buffer.size() || size_t(w)*h*(kind==GL_HALF_FLOAT?8:4)>buffer.size()-offset) {
             fail(GL_INVALID_OPERATION);return;
         }
+        data.version=++ctx.bufferVersion;
         ptr=buffer.data()+offset;
     }
     if(!ptr){fail(GL_INVALID_VALUE);return;}

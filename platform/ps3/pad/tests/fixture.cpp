@@ -2,6 +2,8 @@
 #include "../controller.hpp"
 #include "../capture.hpp"
 #include "../keyboard.hpp"
+#include "../key_reports.hpp"
+#include "../prompts.hpp"
 #ifdef _WIN32
 #include "../../../../tools/ps3/host/glyphs.hpp"
 #endif
@@ -63,6 +65,64 @@ static bool exerciseQueuedAdds() {
         CHECK(events[i+1].type == SDL_JOYDEVICEADDED && events[i+1].jdevice.which == index);
     }
     std::printf("PASS queued head insertions preserve order, device indices and button IDs\n");
+    return true;
+}
+
+static bool exercisePhysicalInput() {
+    const Layout defaults{{"MenuConfirm", "Pad0ButtonA"}, {"MenuCancel", "Pad0ButtonB"},
+        {"MenuSelect", "Pad0ButtonBack"}, {"Move Forward", "Pad1StickLeftY-"}, {"Console Command", "/"}};
+    const Layout custom{{"Move Forward", "[hidden]"}, {"Use", "ButtonX"}, {"Attack", "RightTrigger"},
+        {"Quick Turn", "[unbound]"}, {"Voice Chat", "V"}};
+    auto prompt = [&](const char* name) {
+        const auto* glyph = promptButton(name, custom, defaults, "[hidden]");
+        return std::string(glyph ? glyph : "");
+    };
+    CHECK(prompt("MenuConfirm") == "ButtonA" && prompt("MenuCancel") == "ButtonB");
+    CHECK(prompt("MenuSelect") == "ButtonBack" && prompt("Move Forward") == "StickLeftY-");
+    CHECK(prompt("Use") == "ButtonX" && prompt("Attack") == "RightTrigger");
+    CHECK(prompt("Quick Turn").empty() && prompt("Voice Chat").empty() && prompt("Console Command").empty());
+    std::puts("PASS unassigned menu prompts, per-player pad overrides and keyboard-only bindings");
+    KeyReports reports;
+    int down = 0, up = 0;
+    auto emit = [&](SDL_Scancode key, bool pressed) {
+        if (pressed) ++down;
+        else ++up;
+    };
+    const Uint16 w[] = { SDL_SCANCODE_W }, none[] = {0}, rollover[] = {1};
+    CHECK(!reports.keyboard);
+    reports.report(none, 1, 0, emit);
+    CHECK(!reports.keyboard && down == 0);
+    reports.report(w, 1, 2, emit); // Shift + W
+    CHECK(reports.keyboard && down == 2 && reports.held[SDL_SCANCODE_LSHIFT] && reports.held[SDL_SCANCODE_W]);
+    reports.report(w, 1, 2, emit);
+    reports.report(none, 0, 0, emit);
+    reports.report(rollover, 1, 0, emit);
+    CHECK(down == 2 && up == 0);
+    State neutral{}, drift{}, cross{};
+    drift.axes[0] = 1800;
+    cross.buttons[SDL_CONTROLLER_BUTTON_A] = 1;
+    reports.pad(neutral, drift);
+    reports.pad(cross, cross);
+    reports.pad(cross, neutral);
+    CHECK(reports.keyboard);
+    reports.pad(neutral, cross);
+    CHECK(!reports.keyboard);
+    reports.report(w, 1, 2, emit);
+    reports.report(none, 1, 0, emit);
+    CHECK(!reports.keyboard && up == 2 && down == 2);
+    for (int axis = 0; axis < 6; ++axis) {
+        reports.report(w, 1, 0, emit);
+        CHECK(reports.keyboard);
+        State moved{};
+        moved.axes[axis] = axis >= 4 ? 0 : -20000;
+        reports.pad(neutral, moved);
+        CHECK(!reports.keyboard);
+        reports.report(none, 1, 0, emit);
+    }
+    reports.report(w, 1, 2, emit);
+    reports.disconnect(emit);
+    CHECK(!reports.keyboard && !reports.held[SDL_SCANCODE_W] && down == up);
+    std::puts("PASS physical key edges, modifiers, rollover, DS3 button/axis return and disconnect");
     return true;
 }
 
@@ -228,7 +288,7 @@ int main(int, char**) {
 #endif
     SDL_Event initial{};
     while (SDL_PollEvent(&initial)) {}
-    const bool ok = exerciseKeyboard() && exerciseQueuedAdds() && exercise();
+    const bool ok = exercisePhysicalInput() && exerciseKeyboard() && exerciseQueuedAdds() && exercise();
 #ifdef BARONY_PS3
     barony::pad::shutdown();
 #endif

@@ -11057,7 +11057,7 @@ void actPlayer(Entity* my)
 									// stops save scumming c:
 									if ( !splitscreen )
 									{
-										deleteSaveGame(multiplayer);
+										deleteSaveOnDeath(multiplayer);
 									}
 									else
 									{
@@ -11072,7 +11072,7 @@ void actPlayer(Entity* my)
 										}
 										if (allDead)
 										{
-											deleteSaveGame(multiplayer);
+											deleteSaveOnDeath(multiplayer);
 										}
 									}
 								}

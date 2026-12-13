@@ -25,6 +25,13 @@ Result write(const char* path, const Bytes& bytes, std::time_t stamp) noexcept;
 Result erase(const char* path) noexcept;
 bool exists(const char* path) noexcept;
 
+// Only for a terminal player death. Success accepts a request, whose
+// verification result is delivered by pollDeath on the game thread.
+// File-backed development builds complete inline, like ordinary erase().
+Result eraseOnDeath(const char* path) noexcept;
+bool deathPending() noexcept;
+bool pollDeath(Result& result) noexcept;
+
 // Optional main-thread presentation while a sysutil worker is running.
 // Register before opening any files. Never issue a save from this function.
 void setWaitPump(void (*present)(bool writing)) noexcept;

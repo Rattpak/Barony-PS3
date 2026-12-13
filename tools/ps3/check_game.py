@@ -13,6 +13,8 @@ SPLIT = {"split", "splitreload"}
 
 
 def stages(scenario):
+    if scenario == "nativedeath":
+        return check_survival.stages(native=True) + ["native_slot"]
     if scenario in check_native.PAIR:
         # native_profile precedes SDL initialization in the launcher.
         return stages(check_native.PAIR[scenario]) + ["native_slot"]
@@ -53,6 +55,8 @@ def stages(scenario):
 
 
 def captures(scenario):
+    if scenario == "nativedeath":
+        return [name for name in check_survival.captures() if name != "survival_hit"]
     if scenario in check_native.PAIR:
         return captures(check_native.PAIR[scenario])
     if scenario in check_soak.LIMITS:
@@ -227,6 +231,8 @@ def check(folder):
         return check_survival.check(folder, info, rows, fields)
     if scenario in check_native.PAIR:
         check_native.check(folder, info, rows, log)
+        if scenario == "nativedeath":
+            return check_survival.check(folder, info, rows, fields)
     by_stage = {r["stage"]:r for r in rows}
     def values(name, **expected):
         state = fields(by_stage[name])

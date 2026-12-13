@@ -452,6 +452,7 @@ extern int savegameCurrentFileIndex;
 std::string setSaveGameFileName(bool singleplayer, SaveFileType type, int saveIndex = savegameCurrentFileIndex);
 
 int deleteSaveGame(int gametype, int saveIndex = savegameCurrentFileIndex);
+void deleteSaveOnDeath(int gametype);
 bool saveGameExists(bool singleplayer, int saveIndex = savegameCurrentFileIndex);
 bool anySaveFileExists(bool singleplayer);
 bool anySaveFileExists();

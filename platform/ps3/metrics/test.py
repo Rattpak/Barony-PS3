@@ -83,6 +83,12 @@ class Metrics(unittest.TestCase):
         queue = draws.match([current+" fifo=5,2,1234"], frames)[phase]
         self.assertEqual(queue["fifo"]["wraps"], 2)
         self.assertEqual(queue["fifo"]["wait"]["median_ms"], 1.234)
+        clipped = current + " fifo=5,2,1234 culled="
+        self.assertEqual(draws.match([clipped+"2,72"], frames)[phase]["culled_voxels"],
+                         dict(calls=2, vertices=72))
+        self.assertEqual(draws.fields(clipped+"0,0")["culled"], (0, 0))
+        for invalid in ("2,6", "0,72", "1,35", "1", "1,6,7"):
+            self.assertRaises(ValueError, draws.fields, clipped+invalid)
         self.assertRaises(ValueError, draws.match, [current+" fifo=4,0,2"], frames)
         self.assertRaises(ValueError, draws.match, [current, current], frames)
         self.assertRaises(ValueError, draws.match, [prefix+" cache=4,1,0,0,0"], frames)

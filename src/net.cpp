@@ -6326,7 +6326,7 @@ static std::unordered_map<Uint32, void(*)()> clientPacketHandlers = {
 		{
 			if ( gameModeManager.allowsSaves() )
 			{
-				deleteSaveGame(multiplayer);
+				deleteSaveOnDeath(multiplayer);
 			}
 		}
 	}},
@@ -10171,7 +10171,7 @@ void deleteMultiplayerSaveGames()
 		return;
 	}
 
-	deleteSaveGame(multiplayer); // stops save scumming c:
+	deleteSaveOnDeath(multiplayer); // stops save scumming c:
 
 	for ( int i = 1; i < MAXPLAYERS; ++i )
 	{

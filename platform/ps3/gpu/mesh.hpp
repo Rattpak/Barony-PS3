@@ -25,7 +25,8 @@ Stats stats();
 namespace detail {
 constexpr unsigned vertices=524288;
 struct Cache {
-    struct Entry { uint32_t slot,revision,count,first; };
+    struct Entry { uint32_t slot,revision,count,first:31,indexed:1; };
+    static_assert(sizeof(Entry)==16);
     static constexpr unsigned size=8192;
     Entry entries[size]{};
     unsigned used=0;
@@ -34,15 +35,17 @@ struct Cache {
         const auto& e=find(s);
         return e.slot==s.slot && e.revision==s.revision && e.count==s.count && s.count;
     }
-    bool fits(unsigned count) const { return count<=vertices-used; }
+    bool fits(unsigned count, unsigned limit=vertices) const {
+        return used<=limit && count<=limit-used;
+    }
     // Caller must finish pending draws before resetting the arena.
     void reset() {
         for(auto& e:entries) e={};
         used=0;
     }
-    void insert(const Source &s) {
-        find(s)={s.slot,s.revision,s.count,used};
-        used+=s.count;
+    void insert(const Source &s,bool indexed=false) {
+        find(s)={s.slot,s.revision,s.count,used,indexed};
+        used+=indexed ? s.count/6*4 : s.count;
     }
 };
 }

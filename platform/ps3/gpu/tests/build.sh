@@ -5,11 +5,13 @@ out="${1:-out/ps3/runs/gpu}"
 src=platform/ps3/gpu/tests
 export PATH="/opt/ps3dev/ppu/bin:/opt/ps3dev/bin:$PATH"
 mkdir -p "$out/host"
-for test in layout display eye deferred; do
+for test in layout display eye deferred indexed; do
     g++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
         -fno-sanitize-recover=all "$src/$test.cpp" -o "$out/$test"
     "$out/$test" "$out/$test.ppm" "$out/host/gpu_target.ppm" "$out/host/gpu_display.ppm"
 done | tee "$out/host.log"
+g++ -std=c++17 -Wall -Wextra -Werror -O2 -DNDEBUG "$src/layout.cpp" -o "$out/layout-release"
+"$out/layout-release" | tee -a "$out/host.log"
 python3 "$src/verify.py" "$out/host" | tee -a "$out/host.log"
 for config in Debug Release; do
     dir="$out/$config"
@@ -36,7 +38,13 @@ ppu-nm -C "$out/Debug/gpu_check.elf" > "$out/Debug/linked_symbols.txt"
 grep -Fq 'barony::gpu::captureDeferred()' "$out/Debug/linked_symbols.txt"
 grep -Fq 'barony::gpu::saveDeferred(char const*)' "$out/Debug/linked_symbols.txt"
 grep -aFq '/app_home/fifo-4096.txt' "$out/Debug/gpu/libbarony_gpu.a"
-if grep -aEq 'fifo-4096\.txt|BNY_FIFO' "$out/Release/gpu/libbarony_gpu.a"; then
+grep -aFq '/app_home/flip-stream.txt' "$out/Debug/gpu/libbarony_gpu.a"
+grep -aFq '/app_home/indexed-models.txt' "$out/Debug/gpu/libbarony_gpu.a"
+if grep -aEq 'indexed-models\.txt|BNY_INDEX' "$out/Release/gpu/libbarony_gpu.a"; then
+    echo "Debug index controls in release" >&2
+    exit 1
+fi
+if grep -aEq 'flip-(stream|overlap)\.txt|BNY_(STREAM|FLIP|FIFO)|fifo-(4096|arena)\.txt' "$out/Release/gpu/libbarony_gpu.a"; then
     echo "Debug FIFO experiment in release" >&2
     exit 1
 fi

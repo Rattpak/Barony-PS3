@@ -1,7 +1,7 @@
 #include "barony_sockets.h"
 
-// SDLNet_Init runs even in single player. Only load networking for LAN play.
-// Socket lifetime and final SDLNet_Quit are serialized by the game thread.
+// The optional monitor initializes networking before its worker starts and
+// joins it before SDLNet_Quit. Other builds still initialize on first socket.
 static int initialized;
 
 void barony_net_quit(void) {
@@ -27,7 +27,7 @@ static int checked_index(int fd) {
     return index;
 }
 
-int barony_socket(int type) {
+int barony_net_start(void) {
     if (!initialized) {
         if (netInitialize() != 0) {
             errno = ENETDOWN;
@@ -35,6 +35,11 @@ int barony_socket(int type) {
         }
         initialized = 1;
     }
+    return 0;
+}
+
+int barony_socket(int type) {
+    if (barony_net_start() < 0) return -1;
     return checked_index(socket(AF_INET, type, 0));
 }
 
@@ -65,8 +70,11 @@ int barony_accept(int fd, struct sockaddr* from, socklen_t* length) {
 // Each event has its own small allowance. Polling an idle lobby must never
 // use up the trace for the first actual datagram or a transport error.
 static void trace_udp(const char* event, unsigned* remaining, int fd, int status, unsigned port) {
-    if (!*remaining) return;
-    --*remaining;
+    // The monitoring worker and the game can use different UDP sockets in
+    // parallel. A contended diagnostic can be skipped without waiting.
+    unsigned left = __atomic_load_n(remaining, __ATOMIC_RELAXED);
+    if (!left || !__atomic_compare_exchange_n(remaining, &left, left - 1, 0,
+                                              __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     const int saved = errno;
     printf("BNY_UDP event=%s fd=%d status=%d errno=%d port=%u\n",
            event, fd, status, status < 0 ? saved : 0, port);

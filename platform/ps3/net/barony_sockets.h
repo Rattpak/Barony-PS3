@@ -18,6 +18,7 @@ typedef int SOCKET;
 int SDLNet_GetLastError(void);
 void SDLNet_SetLastError(int error);
 int closesocket(int descriptor);
+int barony_net_start(void);
 int barony_socket(int type);
 int barony_bind_client(int descriptor);
 int barony_accept(int descriptor, struct sockaddr* from, socklen_t* length);

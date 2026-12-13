@@ -2106,6 +2106,31 @@ void temporarilyDisableDithering() {
     ditherDisabledTime = ticks;
 }
 
+#ifdef BARONY_PS3
+namespace {
+// The view angle and projection are constant during each visibility pass.
+// Keep the original float arithmetic, 2-tile exception and 30-degree margin.
+struct ViewCone {
+    float forwardX, forwardY, cutoff;
+    explicit ViewCone(const view_t& camera) {
+        const float a = camera.ang;
+        forwardX = cosf(a);
+        forwardY = sinf(a);
+        const float aspect = (float)camera.winw / (float)camera.winh;
+        const float wfov = std::max(90.f, (float)(fov + 30u) * aspect) * (float)PI / 180.f;
+        cutoff = cosf(wfov * 0.5f);
+    }
+    bool behind(const view_t& camera, real_t x, real_t y) const {
+        const float dx = x - camera.x, dy = y - camera.y;
+        const float len2 = dx*dx + dy*dy;
+        if (len2 < 4) return false;
+        const float scale = 1.0f / sqrtf(len2);
+        return forwardX * (dx * scale) + forwardY * (dy * scale) < cutoff;
+    }
+};
+}
+#endif
+
 void drawEntities3D(view_t* camera, int mode)
 {
 #ifndef EDITOR
@@ -2120,6 +2145,9 @@ void drawEntities3D(view_t* camera, int mode)
 		return;
 	}
 
+#ifdef BARONY_PS3
+    const ViewCone cone(*camera);
+#endif
 	enum SpriteTypes
 	{
 		SPRITE_ENTITY,
@@ -2279,7 +2307,11 @@ void drawEntities3D(view_t* camera, int mode)
 
 				const real_t rx = entity->x / 16.0;
 				const real_t ry = entity->y / 16.0;
+#ifdef BARONY_PS3
+				if ( cone.behind(*camera, rx, ry) )
+#else
 				if ( behindCamera(*camera, rx, ry) )
+#endif
 				{
 					decrease = true;
 					goto end;
@@ -3961,12 +3993,27 @@ void occlusionCulling(map_t& map, view_t& camera)
 	// constrained platforms like nintendo.
 	// plus this function isn't threaded so who cares.
     static std::vector<std::pair<int, int>> open;
+#ifdef BARONY_PS3
+    const ViewCone cone(camera);
+    // The stack stores only in-bounds tiles. Membership needs one byte
+    // per tile and no tree nodes or allocations once the map is warm.
+    static std::vector<unsigned char> visited;
+    visited.assign(size, 0);
+    auto discover = [&](int u, int v) {
+        auto& flag = visited[v + u * map.height];
+        if (flag) return false;
+        flag = 1;
+        return true;
+    };
+#else
     static std::set<std::pair<int, int>> closed;
+    closed.clear();
+    auto discover = [](int u, int v) { return closed.emplace(u, v).second; };
+#endif
 	open.clear();
 	open.reserve(size);
-	closed.clear();
     open.emplace_back(camx, camy);
-    closed.emplace(camx, camy);
+    discover(camx, camy);
 
     // do line tests throughout the map
     while (!open.empty()) {
@@ -3977,7 +4024,11 @@ void occlusionCulling(map_t& map, view_t& camera)
         if (camera.vismap[v + u * map.height]) {
             goto next;
         }
+#ifdef BARONY_PS3
+        if (cone.behind(camera, (real_t)u + 0.5, (real_t)v + 0.5)) {
+#else
         if (behindCamera(camera, (real_t)u + 0.5, (real_t)v + 0.5)) {
+#endif
             goto next;
         }
         for (int foo = -1; foo <= 1; ++foo) {
@@ -4037,28 +4088,28 @@ void occlusionCulling(map_t& map, view_t& camera)
         // if the vis check succeeded, explore adjacent tiles
         if (camera.vismap[v + u * map.height]) {
             if (u < map.width - 1) { // check tiles to the east
-                if (closed.emplace(u + 1, v).second) {
+                if (discover(u + 1, v)) {
                     if (!testTileOccludes(map, uvindex + woff)) {
                         open.emplace_back(u + 1, v);
                     }
                 }
             }
             if (v < map.height - 1) { // check tiles to the south
-                if (closed.emplace(u, v + 1).second) {
+                if (discover(u, v + 1)) {
                     if (!testTileOccludes(map, uvindex + hoff)) {
                         open.emplace_back(u, v + 1);
                     }
                 }
             }
             if (u > 0) { // check tiles to the west
-                if (closed.emplace(u - 1, v).second) {
+                if (discover(u - 1, v)) {
                     if (!testTileOccludes(map, uvindex - woff)) {
                         open.emplace_back(u - 1, v);
                     }
                 }
             }
             if (v > 0) { // check tiles to the north
-                if (closed.emplace(u, v - 1).second) {
+                if (discover(u, v - 1)) {
                     if (!testTileOccludes(map, uvindex - hoff)) {
                         open.emplace_back(u, v - 1);
                     }

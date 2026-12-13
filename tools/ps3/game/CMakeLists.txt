@@ -68,6 +68,14 @@ add_executable(barony_ppu ${GAME_SOURCES}
     "${platform}/audio/mixer.cpp"
     "${platform}/programs.cpp" "${platform}/resources.cpp"
     "${platform}/draw_backend.cpp" "${platform}/picking/selection.cpp")
+option(BARONY_PS3_DEVTOOL "Enable the optional direct-link monitor and game commands" OFF)
+if(BARONY_PS3_DEVTOOL)
+    target_sources(barony_ppu PRIVATE "${platform}/dev/bridge.cpp" "${platform}/dev/game_adapter.cpp")
+    target_compile_definitions(barony_gpu PRIVATE BARONY_PS3_DEVTOOL)
+    set_property(SOURCE "${platform}/dev/bridge.cpp" APPEND PROPERTY COMPILE_DEFINITIONS BARONY_PS3_DEVTOOL)
+    set_property(SOURCE "${platform}/game.cpp" "${root}/src/game.cpp"
+        "${root}/src/init.cpp" "${root}/src/main.cpp" APPEND PROPERTY COMPILE_DEFINITIONS BARONY_PS3_DEVTOOL)
+endif()
 set_source_files_properties("${platform}/content/content.cpp" "${platform}/content/index.cpp"
     PROPERTIES COMPILE_DEFINITIONS "$<$<CONFIG:Release>:BARONY_PS3_STANDALONE>")
 set(debug_root "/app_home/BaronyData/")

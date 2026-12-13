@@ -3,6 +3,7 @@
 #include "progress.hpp"
 #include "read_cache.hpp"
 #include "slots.hpp"
+#include "startup.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -184,15 +185,23 @@ bool published(Key key, const Pair& pair, unsigned bank, const Bytes& record) {
 } // namespace
 
 #ifdef BARONY_NATIVE_GAME
-Result inspectNativeSlot(const Pair& pair, char* detail, std::size_t capacity) {
+Result inspectNativeSlot(const Pair& pair, char* detail, std::size_t capacity, bool restarted) {
     Entry live;
     const auto status = newest(0, pair, live);
     if (status != Result::ok) return status;
     // The starter autosave and floor save must leave two healthy and
     // consecutive generations. An ordinary load can recover from just one.
-    if (!live.redundant || live.generation < 2 || live.stamp <= 0 ||
-            get(pair[1 - live.bank], 8) != live.generation - 1) return Result::verification;
     const auto& current = pair[live.bank];
+    const auto& previous = pair[1 - live.bank];
+    if (live.generation < 2 || live.stamp <= 0 || current.size() <= headerSize)
+        return Result::verification;
+    if (restarted) {
+        // Restart has replaced one of the two identical, verified tombstones.
+        if (previous.size() != headerSize || std::memcmp(previous.data(), "BNY1", 4) ||
+                get(previous, 4) || get(previous, 12) || get(previous, 16) || get(previous, 20) ||
+                get(previous, 24) != checksum(previous)) return Result::verification;
+    } else if (!live.redundant) return Result::verification;
+    if (get(previous, 8) != live.generation - 1) return Result::verification;
     int n = std::snprintf(detail, capacity, "bytes=%u generation=%u crc=%u stamp=%llu",
         unsigned(current.size() - headerSize), unsigned(live.generation), unsigned(get(current, 24)),
         static_cast<unsigned long long>(live.stamp));
@@ -268,6 +277,12 @@ Result Journal::commit(Key key, const Bytes* bytes, std::time_t stamp) {
 namespace {
 std::atomic_flag active = ATOMIC_FLAG_INIT;
 detail::ReadCache reads;
+enum class ContinueHint : unsigned { none, checking, absent, present };
+std::atomic<ContinueHint> firstPlay{ContinueHint::none};
+
+void invalidateContinue() noexcept {
+    firstPlay.store(ContinueHint::none, std::memory_order_release);
+}
 // A valid deletion record is still a file in a directory listing. Retain
 // only the absence hint, never the payload or a positive validity decision.
 std::array<bool, detail::keyCount> deleted{};
@@ -292,10 +307,117 @@ Result allowReplacement(detail::Journal& journal, detail::Key key) {
 struct Release {
     ~Release() { active.clear(std::memory_order_release); }
 };
+
+// Only the immutable, already serialized settings and first-time prompt
+// may be in flight. No game/UI references are held by the writer.
+struct TitleRecord {
+    detail::Key key = detail::badKey;
+    Bytes data;
+    std::time_t stamp = 0;
+};
+std::array<TitleRecord, 2> titleRecords;
+// The first tutorial prompt edits the exact document loaded (or created)
+// during tutorial initialization. Keep that input only until title confirm.
+// It never satisfies a journal preflight, a write verification or a save slot.
+TitleRecord tutorialInput;
+detail::Key startupTutorial = detail::badKey;
+void rememberTutorial(detail::Key key, const Bytes& data, std::time_t stamp) noexcept {
+    if (key != startupTutorial || key == detail::badKey) return;
+    tutorialInput = {};
+    if (!data.empty() && data.size() < 65536) {
+        try { tutorialInput = {key, data, stamp}; }
+        catch (const std::bad_alloc&) {} // the ordinary read remains available
+    }
+}
+unsigned titleCount = 0;
+bool capturingTitle = false;
+std::atomic<bool> titleReady{false};
+std::atomic<bool> titleFallback{false};
+Result titleError = Result::ok;
+
+Result commitWrite(detail::Journal& journal, detail::Key key, const Bytes& bytes, std::time_t stamp) {
+    reads.clear();
+    const auto allowed = allowReplacement(journal, key);
+    if (allowed != Result::ok) return allowed;
+    if (key < 200) deleted[key] = false;
+    const auto status = journal.commit(key, &bytes, stamp);
+    // Character writes cannot deduplicate. At this point a separate
+    // cold load has already proven the exact bytes and newest bank.
+    if (status == Result::ok && key < 200) reads.insert(key, bytes, stamp);
+    if (status == Result::wrongOwner) readErrors[key] = status;
+    return status;
+}
+
+// Only the slot number crosses threads. All later mutations use the
+// same serial journal gate. The death camera never joins a live job.
+std::atomic<detail::Key> pendingDeath{detail::badKey};
+std::atomic<bool> deathReady{false};
+Result deathResult = Result::ok;
+detail::Key verifiedDeath = detail::badKey;
+
+Result commitErase(detail::Journal& journal, detail::Key key, bool death) {
+    if (key < 200) invalidateContinue();
+    if (key == startupTutorial) tutorialInput = {};
+    // Restart and Quit repeat the terminal erase. Only reuse a confirmed
+    // tombstone while the slot and its directory snapshot are unchanged.
+    if (key < 200 && key == verifiedDeath && deleted[key]) return Result::ok;
+    const auto allowed = allowReplacement(journal, key);
+    if (allowed != Result::ok) return allowed;
+    const auto status = journal.commit(key, nullptr, 0);
+    if (key < 200) deleted[key] = status == Result::ok;
+    if (death && status == Result::ok) verifiedDeath = key;
+    return status;
+}
+
+void publishDeath() noexcept {
+    const auto key = pendingDeath.load(std::memory_order_acquire);
+    try {
+        detail::Journal journal{detail::device()};
+        deathResult = commitErase(journal, key, true);
+    } catch (const std::bad_alloc&) {
+        deathResult = Result::noMemory;
+    } catch (...) {
+        deathResult = Result::io;
+    }
+    pendingDeath.store(detail::badKey, std::memory_order_release);
+    deathReady.store(true, std::memory_order_release);
+}
+
+void publishTitle() noexcept {
+    for (unsigned i = 0; i < titleCount; ++i) {
+        auto& item = titleRecords[i];
+        Result status;
+        try {
+            detail::Journal journal{detail::device()};
+            status = commitWrite(journal, item.key, item.data, item.stamp);
+        } catch (const std::bad_alloc&) {
+            status = Result::noMemory;
+        } catch (...) {
+            status = Result::io;
+        }
+        if (status != Result::ok) {
+            if (titleError == Result::ok) titleError = status;
+            std::printf("[storage] title write %u failed: %s\n", item.key, description(status));
+        }
+        item = {};
+    }
+    titleCount = 0;
+    titleReady.store(true, std::memory_order_release);
+}
+
 template<typename Action>
 Result run(Action action, bool mutation = false) noexcept {
     if (active.test_and_set(std::memory_order_acquire)) return Result::busy;
     Release release;
+    // The background writer owns the journal until joined. Holding the
+    // gate while pumping sysutil also rejects reentrant profile callbacks.
+    if (!detail::joinProfileWorker()) return Result::busy;
+    // A simultaneous profile caller may have owned the gate when the
+    // title callback ended. Complete that batch before the next request.
+    if (titleFallback.exchange(false, std::memory_order_acquire)) {
+        capturingTitle = false;
+        publishTitle();
+    }
     // Invalidate before preflight, including failed or interrupted writes.
     if (mutation) reads.clear();
     try {
@@ -312,9 +434,125 @@ Result run(Action action, bool mutation = false) noexcept {
 }
 } // namespace
 
+TitleWrites::TitleWrites() noexcept {
+    if (!detail::foregroundThread()) return;
+    collecting = run([](detail::Journal) {
+        if (capturingTitle) return Result::busy;
+        capturingTitle = true;
+        return Result::ok;
+    }) == Result::ok;
+}
+
+TitleWrites::~TitleWrites() {
+    if (!collecting) return;
+    const auto status = run([](detail::Journal) {
+        capturingTitle = false;
+        tutorialInput = {};
+        startupTutorial = detail::badKey;
+        titleReady.store(false, std::memory_order_release);
+        if (titleCount && !detail::startProfileWorker(publishTitle)) publishTitle();
+        return Result::ok;
+    });
+    if (status != Result::ok) titleFallback.store(true, std::memory_order_release);
+}
+
+Result drainTitleWrites() noexcept {
+    return run([](detail::Journal) {
+        const auto status = titleError;
+        titleError = Result::ok;
+        titleReady.store(false, std::memory_order_release);
+        return status;
+    });
+}
+
+bool pollTitleWrites(Result& result) noexcept {
+    if (!titleReady.load(std::memory_order_acquire) && !titleFallback.load(std::memory_order_acquire))
+        return false;
+    result = drainTitleWrites();
+    return result != Result::busy;
+}
+
+bool primeContinue(const char* tutorialPath, bool (*anySave)()) noexcept {
+    using namespace detail;
+    invalidateContinue();
+    if (!ReadCache::enabled || !anySave) return false;
+    const auto status = run([&](Journal journal) {
+        ProgressRecord tutorial, character;
+        tutorial.key = keyOf(tutorialPath);
+        tutorialInput = {};
+        startupTutorial = (tutorial.key == 207 || tutorial.key == 208) ? tutorial.key : badKey;
+        const auto result = journal.media.play(tutorial, character);
+        if (result != Result::ok) return result;
+        // Only validated generations enter the existing, bounded read cache.
+        // Decode the actual save below, after releasing the storage gate.
+        for (auto* file : {&tutorial, &character}) {
+            if (file->key == badKey) continue;
+            Entry live;
+            const auto found = newest(file->key, file->banks, live);
+            if (found == Result::missing) continue;
+            if (found != Result::ok) return found;
+            auto& bytes = file->banks[live.bank];
+            if (bytes.size() == headerSize) {
+                if (file->key < 200) deleted[file->key] = true;
+                continue;
+            }
+            bytes.erase(bytes.begin(), bytes.begin() + headerSize);
+            reads.insert(file->key, bytes, live.stamp);
+        }
+        firstPlay.store(ContinueHint::checking, std::memory_order_release);
+        return Result::ok;
+    });
+    if (status != Result::ok) return false;
+    try {
+        const auto hint = anySave() ? ContinueHint::present : ContinueHint::absent;
+        auto checking = ContinueHint::checking;
+        return firstPlay.compare_exchange_strong(checking, hint, std::memory_order_acq_rel);
+    } catch (...) {
+        invalidateContinue();
+        return false;
+    }
+}
+
+bool takeContinue(bool& available) noexcept {
+    // Deliberately independent of the title writer's journal gate. No slot
+    // data or mutation authority crosses this one-shot presentation hint.
+    const auto hint = firstPlay.exchange(ContinueHint::none, std::memory_order_acq_rel);
+    if (hint != ContinueHint::present && hint != ContinueHint::absent) return false;
+    available = hint == ContinueHint::present;
+    return true;
+}
+
+Result primeProgressReads() noexcept {
+    using namespace detail;
+    if (!ReadCache::enabled) return Result::ok;
+    return run([](Journal journal) {
+        reads.clear();
+        ProgressGroup group;
+        Bytes requested;
+        for (unsigned i = 0; i < group.size(); ++i) {
+            group[i].key = 203 + i; // achievements, unlocks, single-player events
+            group[i].value = &requested;
+        }
+        const auto fetched = journal.media.progress(group, false);
+        if (fetched != Result::ok) return fetched;
+        for (auto& item : group) {
+            Entry live;
+            const auto status = newest(item.key, item.banks, live);
+            if (status == Result::missing) continue;
+            if (status != Result::ok) return status;
+            auto& bytes = item.banks[live.bank];
+            bytes.erase(bytes.begin(), bytes.begin() + headerSize);
+            reads.insert(item.key, bytes, live.stamp);
+        }
+        return Result::ok;
+    });
+}
+
 void detail::discardCachedReads() noexcept {
     reads.clear();
+    tutorialInput = {};
     deleted.fill(false);
+    verifiedDeath = badKey;
     // Preserve readErrors. A refreshed directory listing is not a
     // successful load of a previously unreadable character.
 }
@@ -323,7 +561,7 @@ bool managed(const char* path) noexcept { return detail::keyOf(path) != detail::
 
 bool mayContainSave(const char* path) noexcept {
     const auto key = detail::keyOf(path);
-    if (key >= 200) return false;
+    if (key >= 200 || pendingDeath.load(std::memory_order_acquire) == key) return false;
     // Unavailable hints fall through to normal reads and error reporting.
     const auto status = run([&](detail::Journal journal) {
         return !deleted[key] && journal.media.mayContain(key) ? Result::ok : Result::missing;
@@ -334,9 +572,15 @@ bool mayContainSave(const char* path) noexcept {
 Result read(const char* path, Bytes& bytes, std::time_t& stamp) noexcept {
     bytes.clear();
     stamp = 0;
-    return run([&](detail::Journal journal) {
-        const auto key = detail::keyOf(path);
+    const auto key = detail::keyOf(path);
+    if (key < 200 && pendingDeath.load(std::memory_order_acquire) == key) return Result::missing;
+    const auto status = run([&](detail::Journal journal) {
         if (key >= detail::keyCount) return Result::invalidPath;
+        if (capturingTitle && key == tutorialInput.key && detail::foregroundThread()) {
+            bytes = tutorialInput.data;
+            stamp = tutorialInput.stamp;
+            return Result::ok;
+        }
         // Preserve the failed-probe state even if allocation throws.
         readErrors[key] = Result::io;
         auto result = Result::ok;
@@ -345,33 +589,71 @@ Result read(const char* path, Bytes& bytes, std::time_t& stamp) noexcept {
             if (result == Result::ok) reads.insert(key, bytes, stamp);
         }
         if (key < 200) deleted[key] = result == Result::missing;
+        if (key == startupTutorial) {
+            if (result == Result::ok) rememberTutorial(key, bytes, stamp);
+            else tutorialInput = {};
+        }
         readErrors[key] = result == Result::missing ? Result::ok : result;
         return result;
     });
+    if (key < 200 && status != Result::ok && status != Result::missing) invalidateContinue();
+    return status;
 }
 Result write(const char* path, const Bytes& bytes, std::time_t stamp) noexcept {
     return run([&](detail::Journal journal) {
         const auto key = detail::keyOf(path);
-        const auto allowed = allowReplacement(journal, key);
-        if (allowed != Result::ok) return allowed;
-        if (key < 200) deleted[key] = false;
-        const auto status = journal.commit(key, &bytes, stamp);
-        // Character writes cannot deduplicate. At this point a separate
-        // cold load has already proven the exact bytes and newest bank.
-        if (status == Result::ok && key < 200) reads.insert(key, bytes, stamp);
-        if (status == Result::wrongOwner) readErrors[key] = status;
+        if (key < 200) invalidateContinue();
+        if (key == verifiedDeath) verifiedDeath = detail::badKey;
+        if (key == startupTutorial) tutorialInput = {};
+        if (capturingTitle && detail::foregroundThread() && (key == 200 || key == 207 || key == 208) &&
+                titleCount < titleRecords.size() && !bytes.empty() && bytes.size() <= 128 * 1024) {
+            try {
+                titleRecords[titleCount] = {key, bytes, stamp};
+                ++titleCount;
+                return Result::ok;
+            } catch (const std::bad_alloc&) {} // Fall back to synchronous I/O.
+        }
+        if (titleCount) publishTitle();
+        const auto status = commitWrite(journal, key, bytes, stamp);
+        if (status == Result::ok) rememberTutorial(key, bytes, stamp);
         return status;
-    }, true);
+    });
 }
 Result erase(const char* path) noexcept {
     return run([&](detail::Journal journal) {
-        const auto key = detail::keyOf(path);
-        const auto allowed = allowReplacement(journal, key);
-        if (allowed != Result::ok) return allowed;
-        const auto status = journal.commit(key, nullptr, 0);
-        if (key < 200) deleted[key] = status == Result::ok;
-        return status;
+        return commitErase(journal, detail::keyOf(path), false);
     }, true);
+}
+
+Result eraseOnDeath(const char* path) noexcept {
+    const auto key = detail::keyOf(path);
+    if (key >= 200) return Result::invalidPath;
+    if (pendingDeath.load(std::memory_order_acquire) == key) return Result::ok;
+    return run([&](detail::Journal journal) {
+        invalidateContinue();
+        if (verifiedDeath == key && deleted[key]) return Result::ok;
+        if (detail::foregroundThread()) {
+            pendingDeath.store(key, std::memory_order_release);
+            if (detail::startProfileWorker(publishDeath)) return Result::ok;
+            pendingDeath.store(detail::badKey, std::memory_order_release);
+        }
+        // Thread allocation failure must never silently retain a live save.
+        return commitErase(journal, key, true);
+    }, true);
+}
+
+bool deathPending() noexcept {
+    return pendingDeath.load(std::memory_order_acquire) != detail::badKey;
+}
+
+bool pollDeath(Result& result) noexcept {
+    if (!deathReady.load(std::memory_order_acquire)) return false;
+    const auto status = run([&](detail::Journal) {
+        if (!deathReady.exchange(false, std::memory_order_acquire)) return Result::missing;
+        result = deathResult;
+        return Result::ok;
+    });
+    return status == Result::ok;
 }
 bool exists(const char* path) noexcept {
     Bytes bytes;

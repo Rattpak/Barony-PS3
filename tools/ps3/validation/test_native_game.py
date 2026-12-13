@@ -41,6 +41,16 @@ class NativePair(unittest.TestCase):
         native.check(self.first, self.meta, self.saved, "")
         native.check(self.second, self.reload, self.restored, "")
 
+    def test_death_journal(self):
+        meta = dict(self.meta, scenario="nativedeath")
+        previous = self.saved[-2]["detail"]
+        fresh = previous.replace("generation=3", "generation=4")
+        native.check(self.first, meta, self.events(meta, self.before, fresh), "")
+        for start, finish in ((self.before, previous), (self.before, fresh.replace("stores=4", "stores=2")),
+                              (self.restored[0]["detail"], fresh)):
+            with self.assertRaises(ValueError):
+                native.check(self.first, meta, self.events(meta, start, finish), "")
+
     def test_mismatch(self):
         for field in ("bytes=15324", "generation=3", "crc=102030", "stamp=1745", "stores=0",
                       "loads=1", "origin=0123456789abcdef"):

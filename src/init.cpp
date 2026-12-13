@@ -28,6 +28,12 @@
 #include "light.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/tiles/surface.hpp"
+#ifdef BARONY_PS3_CONTENT_INDEX
+#include "platform/ps3/ui/item_prefetch.hpp"
+#endif
+#endif
+#ifdef BARONY_PS3_DEVTOOL
+#include "platform/ps3/dev/bridge.hpp"
 #endif
 #include "net.hpp"
 #ifdef EDITOR
@@ -1402,6 +1408,9 @@ int deinitApp()
 	}
 
 	printlog("freeing ui resources...\n");
+#if defined(BARONY_PS3) && defined(BARONY_PS3_CONTENT_INDEX)
+	barony::ui::itemIcons.shutdown();
+#endif
 	Text::dumpCache();
 	Image::dumpCache();
 	Font::dumpCache();
@@ -1537,6 +1546,9 @@ int deinitApp()
 	}
 
 	// close network interfaces
+#ifdef BARONY_PS3_DEVTOOL
+    barony::dev::stop();
+#endif
 	closeNetworkInterfaces();
 
 	// shutdown SDL subsystems

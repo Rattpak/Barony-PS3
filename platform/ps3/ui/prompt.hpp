@@ -32,8 +32,11 @@ inline constexpr const char* commonFeedback[] = {
     "images/ui/Inventory/tooltips/Unidentified_Icon.png",
     "images/ui/Inventory/tooltips/HUD_Tooltip_Icon_WGT_00.png",
     "images/ui/Inventory/tooltips/HUD_Tooltip_Icon_Money_00.png",
-    "images/ui/HUD/indicators/damageB_3x.png",
-    "images/ui/HUD/indicators/damage_3x.png",
+    // HUD_settings.json uses point sampling and clamp. Unprefixed keys
+    // create different textures and make the first hit read the files again.
+    "*#images/ui/HUD/indicators/damageB_3x.png",
+    "*#images/ui/HUD/indicators/damage_3x.png",
+    "*#images/ui/HUD/indicators/damage_blocked_3x.png",
     "*#images/ui/HUD/enemybar/HUD_EnemyHP_Back_Body_01.png",
     "*#images/ui/HUD/enemybar/HUD_EnemyHP_Back_Cap_01.png",
     "*#images/ui/HUD/enemybar/HUD_EnemyHP_DMG_Body_01.png",
@@ -44,6 +47,38 @@ inline constexpr const char* commonFeedback[] = {
     "*#images/ui/HUD/enemybar/HUD_EnemyHP_Face3_00.png",
     "*#images/ui/HUD/enemybar/HUD_EnemyHP_Face2_00.png",
     "*#images/ui/HUD/enemybar/HUD_EnemyHP_Face1_00.png",
+    // Damage flashes step through these frames over consecutive ticks.
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPBot_01.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPMid_01.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPEnd_F01.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPBot_02.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPMid_02.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPEnd_F02.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPBot_03.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPMid_03.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPEnd_F03.png",
+    "*#images/ui/HUD/hpmpbars/HUD_Bars_HPEnd_F04.png",
+    "*images/ui/HUD/statusfx/bleed.png",
+    // Common skill-up backgrounds. Individual skill icons stay on demand.
+    "#*images/ui/SkillSheet/UI_Skills_Icons_BG00_00.png",
+    "#*images/ui/SkillSheet/UI_Skills_Icons_BG20_00.png",
+    "*images/ui/HUD/HUD_SkillUp_BG_00.png",
+    "*images/ui/HUD/HUD_SkillUp_BG20_00.png",
+    // The menu cache can be evicted on entering the dungeon. Widget
+    // selectors use different keys from the HUD interaction prompts.
+    "*images/ui/Main Menus/Selector_TL.png",
+    "*images/ui/Main Menus/Selector_TR.png",
+    "*images/ui/Main Menus/Selector_BL.png",
+    "*images/ui/Main Menus/Selector_BR.png",
+    "*images/ui/Glyphs/G_PS_X_Press00.png",
+    "*images/ui/Glyphs/G_PS_X00.png",
+    // First frame of MainMenu::openGameoverWindow in a normal solo run.
+    // Only the background requests point sampling. Leave custom runs,
+    // ghost controls and alternate button states on the ordinary load path.
+    "*images/ui/GameOver/UI_GameOver_BG_02E.png",
+    "images/ui/GameOver/UI_GameOver_Button_Quit_02.png",
+    "images/ui/GameOver/UI_GameOver_Button_Lobby_02.png",
+    "images/ui/GameOver/UI_GameOver_Button_Restart_02.png",
 };
 
 inline void warmFeedback() {

@@ -80,6 +80,11 @@ bool clear(const State &, uint32_t argb, bool color, bool depth);
 // Synchronous, top row first, RGBA8. Explicit reads preserve the binding.
 bool readTargetPixels(uint32_t handle, Rect rect, uint8_t *rgba, size_t pitch);
 bool readPixels(Rect rect, uint8_t *rgba, size_t pitch); // current target
+#ifdef BARONY_PS3_DEVTOOL
+// Call immediately before present(). Writes exactly w*h*3 RGB8 bytes, top
+// row first. No pointer is retained. On failure w=h=0 and data is unusable.
+bool captureRgb(unsigned char *data, size_t capacity, unsigned &w, unsigned &h);
+#endif
 
 // One cell is 6 x 8 pixels times scale. The text writes the exact supplied
 // ARGB with clipped clears, without requiring textures or a working shader.

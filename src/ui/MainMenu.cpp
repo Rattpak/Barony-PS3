@@ -2,6 +2,7 @@
 #include "MainMenu.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/pad/capture.hpp"
+#include "platform/ps3/pad/pad.hpp"
 #endif
 #include "Frame.hpp"
 #include "Image.hpp"
@@ -32,6 +33,9 @@
 #include "../colors.hpp"
 #include "../book.hpp"
 #include "../scrolls.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/storage/startup.hpp"
+#endif
 
 #include <cassert>
 #include <functional>
@@ -18419,7 +18423,11 @@ failed:
 		        	input.consumeBindingsSharedWithBinding("KeyboardLogin");
 #ifndef NINTENDO
 					// release any controller assigned to this player
-					if (inputs.hasController(player)) {
+					if (inputs.hasController(player)
+#ifdef BARONY_PS3
+                        && !barony::pad::keyboardPrompts(player)
+#endif
+                    ) {
 						inputs.removeControllerWithDeviceID(inputs.getControllerID(player));
 						for (int c = 0; c < MAX_SPLITSCREEN; ++c) {
 							Input::inputs[c].refresh();
@@ -18437,11 +18445,20 @@ failed:
 		    });
 		start->setDrawCallback([](const Widget& widget, SDL_Rect pos){
 		    const int player = widget.getOwner();
+#ifdef BARONY_PS3
+            // One glyph for this seat. A default keyboard assignment alone
+            // must not add a Space bar alongside the PlayStation Cross.
+            const bool keyboardAvailable = barony::pad::keyboardPrompts(player);
+            const bool controllerAvailable = !keyboardAvailable &&
+                (inputs.getPlayerIDAllowedKeyboard() == player || inputs.hasController(player) ||
+                 currentLobbyType != LobbyType::LobbyLocal || isControllerAvailable(player, countUnassignedControllers()));
+#else
 			const bool keyboardAvailable = inputs.getPlayerIDAllowedKeyboard() == player ||
 				currentLobbyType != LobbyType::LobbyLocal;
 		    const bool controllerAvailable = inputs.hasController(player) ||
 				(currentLobbyType != LobbyType::LobbyLocal && countControllers()) ||
 				isControllerAvailable(player, countUnassignedControllers());
+#endif
 		    const bool pressed = ticks % TICKS_PER_SECOND >= TICKS_PER_SECOND / 2;
 		    const SDL_Rect viewport{0, 0, Frame::virtualScreenX, Frame::virtualScreenY};
 #ifdef NINTENDO
@@ -23085,7 +23102,16 @@ failed:
 		banner_title->setFont(smallfont_outline);
 		banner_title->setJustify(Field::justify_t::CENTER);
 
+#ifdef BARONY_PS3
+		const auto checkStart = SDL_GetTicks();
+		bool continueAvailable = false;
+		const bool prepared = barony::storage::takeContinue(continueAvailable);
+		if (!prepared) continueAvailable = anySaveFileExists();
+		printlog("[startup] Play hint=%u continue=%u check=%u ms", unsigned(prepared),
+			unsigned(continueAvailable), unsigned(SDL_GetTicks() - checkStart));
+#else
 		bool continueAvailable = anySaveFileExists();
+#endif
 
 		auto hall_of_trials_button = window->addButton("hall_of_trials");
 		hall_of_trials_button->setSize(SDL_Rect{ 134, 176, 168, 52 });
@@ -26348,6 +26374,11 @@ failed:
 	}
 
 	void doMainMenu(bool ingame) {
+#ifdef BARONY_PS3
+		barony::storage::Result titleResult;
+		if (barony::storage::pollTitleWrites(titleResult))
+			printlog("[storage] title profile: %s", barony::storage::description(titleResult));
+#endif
         if (video_refresh) {
 			Frame::guiResize(0, 0); // resize gui for new aspect ratio
             createMainMenu(!intro);
@@ -26673,13 +26704,39 @@ failed:
 		button->setHideSelectors(true);
 		button->addWidgetAction("MenuConfirm", "button");
 		button->setCallback([](Button&){
+#ifdef BARONY_PS3
+			const auto start = SDL_GetTicks();
+			printlog("[startup] title confirm");
+#endif
 		    destroyMainMenu();
 		    createMainMenu(false);
+#ifdef BARONY_PS3
+			const auto built = SDL_GetTicks();
+			Uint32 mounted, saved, prompted;
+			// Serialize on the UI thread. Native savedata preflight, commit
+			// and verification run independently of the first menu frame.
+			{
+			barony::storage::TitleWrites titleWrites;
+#endif
 			settingsMount(false);
+#ifdef BARONY_PS3
+			mounted = SDL_GetTicks();
+#endif
 			(void)settingsSave();
+#ifdef BARONY_PS3
+			saved = SDL_GetTicks();
+#endif
 			if (!firstTimeTutorialPrompt()) {
 				soundActivate();
 			}
+#ifdef BARONY_PS3
+			prompted = SDL_GetTicks();
+			}
+			const auto end = SDL_GetTicks();
+			printlog("[startup] title confirm ms menu=%u mount=%u settings=%u prompt=%u dispatch=%u total=%u",
+				unsigned(built - start), unsigned(mounted - built), unsigned(saved - mounted),
+				unsigned(prompted - saved), unsigned(end - prompted), unsigned(end - start));
+#endif
 		    });
 		button->setTickCallback([](Widget& widget){
 			const int pace = TICKS_PER_SECOND * 4;
@@ -27664,6 +27721,26 @@ failed:
 #endif
 	}
 
+#ifdef BARONY_PS3
+    // A fast restart may be selected while the mirrored deletion is still
+    // in flight. Keep drawing the grave and retry the selected action from
+    // its own widget. Closing the window cancels the pending action.
+    static bool graveReady(Button& button) {
+        if (!gameModeManager.allowsSaves()) return true;
+        if (barony::storage::deathPending()) {
+            button.setTickCallback([](Widget& widget) {
+                if (barony::storage::deathPending()) return;
+                widget.setTickCallback(nullptr);
+                if (!fadeout && !gamePaused && !widget.isToBeDeleted()) widget.activate();
+            });
+            return false;
+        }
+        // A successfully verified death is a no-op here. Retry failures
+        // before a fade can change the active slot or close the window.
+        return deleteSaveGame(multiplayer) == 0;
+    }
+#endif
+
     void openGameoverWindow(int player, bool tutorial) {
         static ConsoleVariable<bool> gameover_purple("/gameover_purple", true);
 
@@ -27947,10 +28024,14 @@ failed:
                     //auto frame = static_cast<Frame*>(window->getParent());
                     //frame->removeSelf();
 
+#ifdef BARONY_PS3
+					if (!graveReady(button)) return;
+#else
 					if ( gameModeManager.allowsSaves() )
 					{
 						deleteSaveGame(multiplayer);
 					}
+#endif
 				    pauseGame(2, 0);
 				    destroyMainMenu();
 				    createDummyMainMenu();
@@ -27983,6 +28064,11 @@ failed:
 					if ( fadeout ) {
 						return;
 					}
+#ifdef BARONY_PS3
+				if (gameModeManager.currentMode != GameModeManager_t::GAME_MODE_TUTORIAL
+					&& gameModeManager.currentMode != GameModeManager_t::GAME_MODE_TUTORIAL_INIT
+					&& !graveReady(button)) return;
+#endif
 				soundActivate();
 				//auto window = static_cast<Frame*>(button.getParent());
 				//auto frame = static_cast<Frame*>(window->getParent());
@@ -27993,10 +28079,12 @@ failed:
 				createDummyMainMenu();
 				if ( gameModeManager.currentMode != GameModeManager_t::GameModes::GAME_MODE_TUTORIAL
 					&& gameModeManager.currentMode != GameModeManager_t::GameModes::GAME_MODE_TUTORIAL_INIT ) {
+#ifndef BARONY_PS3
 					if ( gameModeManager.allowsSaves() )
 					{
 						deleteSaveGame(multiplayer);
 					}
+#endif
 					beginFade(MainMenu::FadeDestination::GameStart);
 				}
 				else {
