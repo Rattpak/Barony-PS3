@@ -63,7 +63,10 @@ struct Profiler {
         const unsigned total=us(start,end);
         ++frames;
         if(frames>8 && frames%30) {
-            if(total<100000 || stalls>=256) return;
+            // First-use uploads can stall a slide for two or three refreshes
+            // without ever reaching the general 100 ms stall threshold.
+            const bool burst = !menu && total >= 20000 && work.images.builds + work.text.builds >= 8;
+            if((total<100000 && !burst) || stalls>=256) return;
             ++stalls;
         }
         auto part=[&](Stamp a,Stamp b){return span(start,a,b,end);};

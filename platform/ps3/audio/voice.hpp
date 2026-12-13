@@ -22,6 +22,9 @@ struct Voice {
     bool spatial{};
     unsigned id{};
     float left{}, right{};
+#ifdef BARONY_PS3_DEBUG_PROFILE
+    unsigned shortBlocks=0; // output thread only, inspected after join
+#endif
     alignas(128) float pcm[capacity*2];
     bool claim() {
         unsigned free=Idle;
@@ -41,6 +44,9 @@ struct Voice {
         const auto end=written.load();
         auto count=end-at;
         if (count>frames) count=frames;
+#ifdef BARONY_PS3_DEBUG_PROFILE
+        if (count<frames && state==Playing) ++shortBlocks;
+#endif
         for(unsigned i=0;i<count;++i) {
             unsigned j=((at+i)&(capacity-1))*2;
             dst[2*i] += pcm[j]*l;

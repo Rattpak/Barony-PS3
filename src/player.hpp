@@ -18,6 +18,9 @@
 #include "input.hpp"
 #include "ui/Frame.hpp"
 #include "ui/Field.hpp"
+#ifdef BARONY_PS3
+#include <memory>
+#endif
 
 
 //Splitscreen support stuff.
@@ -2066,6 +2069,10 @@ public:
 				DialogueType_t dialogueType = DIALOGUE_NONE;
 				SDL_Surface* blitDialogueTooltip();
 				SDL_Surface* dialogueTooltipSurface = nullptr;
+#ifdef BARONY_PS3
+				// One upload per text change, owned by this player's dialogue.
+				std::unique_ptr<TempTexture> dialogueTexture;
+#endif
 				void updateWorldCoordinates();
 				Dialogue_t() {};
 				Dialogue_t(int player)

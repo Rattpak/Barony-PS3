@@ -17,6 +17,9 @@
 #include "light.hpp"
 #include "monster.hpp"
 #include "interface/consolecommand.hpp"
+#ifdef BARONY_PS3_POOL_STATS
+#include "engine/live_memory.hpp"
+#endif
 
 // entity flags
 #define BRIGHT 1
@@ -47,6 +50,9 @@ struct spell_t;
 
 // entity class
 class Entity
+#ifdef BARONY_PS3_POOL_STATS
+	: private barony::memory::LivePayload<Entity>
+#endif
 {
 	Sint32& circuit_status;	// Use CIRCUIT_OFF and CIRCUIT_ON.
 	Sint32& switch_power;	// Switch/mechanism power status.

@@ -28569,6 +28569,18 @@ list_t* TileEntityListHandler::getTileList(int x, int y)
 std::vector<list_t*> TileEntityListHandler::getEntitiesWithinRadius(int u, int v, int radius)
 {
 	std::vector<list_t*> return_val;
+#ifdef BARONY_PS3
+	// Collision probes request a 5x5 neighborhood for each attempted move.
+	// Allocate once for the tiles that actually intersect the grid.
+	if ( radius > 0 && radius <= 8 )
+	{
+		auto count = [radius](int center) {
+			return std::max(0, std::min(kMaxMapDimension - 1, center + radius)
+				- std::max(0, center - radius) + 1);
+		};
+		return_val.reserve(count(u) * count(v));
+	}
+#endif
 	for ( int i = u - radius; i <= u + radius; ++i )
 	{
 		for ( int j = v - radius; j <= v + radius; ++j )

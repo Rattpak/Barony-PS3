@@ -105,18 +105,29 @@ struct Peer {
 #else
         constexpr auto build="standalone";
 #endif
+        char pools[320]{};
+        const auto& p = g.pools;
+        if (p.valid) {
+            const int size = std::snprintf(pools, sizeof pools,
+                ",\"pools\":{\"images\":%u,\"text\":%u,\"names\":%u,\"voxels\":%u,"
+                "\"entities\":%u,\"stats\":%u,\"map\":%u,\"spells\":%u,"
+                "\"audio\":%u,\"saves\":%u,\"rimages\":%u,\"rtext\":%u}",
+                p.images,p.text,p.names,p.voxels,p.entities,p.stats,p.map,p.spells,
+                p.audio,p.saves,p.rimages,p.rtext);
+            if (size <= 0 || size >= int(sizeof pools)) pools[0] = 0;
+        }
         send("stats","\"build\":\"%s\",\"state\":\"%s\",\"map\":\"%s\",\"region\":\"%s\","
              "\"level\":%d,\"seed\":%u,\"ticks\":%u,\"frame\":%u,\"fps\":%u.%u,"
              "\"ms\":%u.%03u,\"max_ms\":%u.%03u,\"drops\":%u,"
              "\"xdr_free\":%u,\"xdr_total\":%u,\"spu_jobs\":%s,"
              "\"hp\":%d,\"max_hp\":%d,\"mp\":%d,\"max_mp\":%d,\"secret\":%u,\"cheats\":%u,"
              "\"cheats_control\":%u,\"screenshot\":true,\"xmb\":true,\"draws\":%u,\"triangles\":%u,\"uploads\":%u,\"waits\":%u,\"wait_us\":%llu,"
-             "\"textures\":%u,\"rsx_used\":%u,\"rsx_total\":%u}",
+             "\"textures\":%u,\"rsx_used\":%u,\"rsx_total\":%u%s}",
              build,state,name,region,g.level,g.seed,g.ticks,s.frame,s.rate10/10,s.rate10%10,
              s.meanUs/1000,s.meanUs%1000,s.worstUs/1000,s.worstUs%1000,drops.load(),
              g.xdr_free,g.xdr_total,spu,g.hp,g.max_hp,g.mp,g.max_mp,g.secret,g.cheats,
              unsigned(g.cheats_control),g.draws,g.triangles,g.uploads,g.waits,g.wait_us,
-             g.textures,g.rsx_used,g.rsx_total);
+             g.textures,g.rsx_used,g.rsx_total,pools);
     }
     // Network-order integers are native on the big-endian PPU. One
     // selective retry window per pass bounds the cost of a busy client.
@@ -251,6 +262,9 @@ void start() {
 }
 void stop() {
     if (!running.exchange(0)) return;
+#ifdef BARONY_PS3_DEBUG_PROFILE
+    reportPoolTimes();
+#endif
     uint64_t result=0;
     sysThreadJoin(thread,&result);
     shot.release();

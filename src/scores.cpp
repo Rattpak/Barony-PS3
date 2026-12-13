@@ -6140,6 +6140,7 @@ int saveGame(int saveIndex) {
 	if (!result && !intro) {
 		messagePlayer(clientnum, MESSAGE_MISC, "%s", errno == ENOSPC ?
 			"Autosave failed. Free space on the PS3 hard drive." :
+			errno == ENOMEM ? "Autosave failed. Not enough system memory. The previous save is unchanged." :
 			"Autosave failed. Check your PS3 saved data.");
 	}
 #else

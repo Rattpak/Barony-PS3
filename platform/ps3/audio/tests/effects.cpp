@@ -58,9 +58,9 @@ int main() {
         assert(play(155,Environment,1)==(i==0));
     }
     assert(play(133,Ambient,1,128)); // fire wave
-    for (unsigned i=0; i<8; ++i) assert(play(300+i,Gameplay,.1f));
-    assert(!play(308,Gameplay,.1f));
-    for (unsigned id : {21,81,169,170}) assert(play(id,Gameplay,.5f));
+    for (unsigned i=0; i<EffectSlots::shared; ++i) assert(play(300+i,Gameplay,.1f));
+    assert(!play(300+EffectSlots::shared,Gameplay,.1f));
+    for (unsigned id : {21,81,169,170,29,30,31,183}) assert(play(id,Gameplay,.5f));
     assert(!play(22,Gameplay,1));
     std::puts("PASS ambient and distant saturation, fire wave, door, gate and spell reservations");
 

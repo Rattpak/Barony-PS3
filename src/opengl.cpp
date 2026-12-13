@@ -1668,10 +1668,19 @@ void glDrawEnemyBarSprite(view_t* camera, int mode, int playerViewport, void* en
 		return;
 	}
 	auto enemybar = (EnemyHPDamageBarHandler::EnemyHPDetails*)enemyHPBarDetails;
+#ifdef BARONY_PS3
+    if (!enemybar->worldTexture) return;
+    const int statusHeight = enemybar->barState.statusHeight;
+    const int spriteHeight = enemybar->worldTexture->h;
+#else
 	SDL_Surface* sprite = enemybar->worldSurfaceSprite;
 	if (!sprite || !enemybar->worldTexture) {
 		return;
 	}
+    const int statusHeight = enemybar->worldSurfaceSpriteStatusEffects ?
+        enemybar->worldSurfaceSpriteStatusEffects->h : 0;
+    const int spriteHeight = sprite->h;
+#endif
 
 	// bind texture
 	TempTexture* tex = enemybar->worldTexture;
@@ -1687,8 +1696,7 @@ void glDrawEnemyBarSprite(view_t* camera, int mode, int playerViewport, void* en
     
     // model matrix
     const float height = (float)enemybar->worldZ - 6.f;
-    const float drawOffsetY = enemybar->worldSurfaceSpriteStatusEffects ?
-        enemybar->worldSurfaceSpriteStatusEffects->h / -2.f : 0.f;
+    const float drawOffsetY = statusHeight / -2.f;
     v = vec4((float)enemybar->worldX * 2.f, -height * 2.f, (float)enemybar->worldY * 2.f, 0.f);
     (void)translate_mat(&t, &m, &v); m = t;
     mat4x4_t i;
@@ -1716,7 +1724,7 @@ void glDrawEnemyBarSprite(view_t* camera, int mode, int playerViewport, void* en
         {
             // sprite height >50 means status effects active, let the effect do the padding
             // otherwise push approx below XP bar, 26 pixels
-            topOfWindow += factorY * (sprite->h > 50 ? 0 : -26); 
+            topOfWindow += factorY * (spriteHeight > 50 ? 0 : -26);
         }
         float pixelOffset = drawOffsetY;
 		vec4_t screenCoordinates = project(&worldCoords, &m, &camera->projview, &window);
@@ -1791,12 +1799,25 @@ void glDrawWorldDialogueSprite(view_t* camera, void* worldDialogue, int mode)
 	}
 
 	// bind texture
+#ifdef BARONY_PS3
+	auto& tex = dialogue->dialogueTexture;
+	if (!tex) {
+		tex = std::make_unique<TempTexture>();
+		tex->load(sprite, false, true);
+		if (!tex->w || !tex->h) {
+			tex.reset();
+			return;
+		}
+	}
+	tex->bind();
+#else
 	TempTexture* tex = nullptr;
 	tex = new TempTexture();
 	if (sprite) {
 		tex->load(sprite, false, true);
         tex->bind();
 	}
+#endif
     
     // depth range
     GL_CHECK_ERR(glDepthRange(0.f, .6f));
@@ -1873,10 +1894,12 @@ void glDrawWorldDialogueSprite(view_t* camera, void* worldDialogue, int mode)
     spriteMesh.draw();
 
     // cleanup
+#ifndef BARONY_PS3
 	if (tex) {
 		delete tex;
 		tex = nullptr;
 	}
+#endif
     
     // reset GL state
     GL_CHECK_ERR(glDepthRange(0.f, 1.f));

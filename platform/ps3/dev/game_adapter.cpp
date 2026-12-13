@@ -1,5 +1,10 @@
 #include "game_adapter.hpp"
 #include "../gpu/gpu.hpp"
+#include "../ui/cache.hpp"
+#include "../storage/startup.hpp"
+#include "../audio/mixer.hpp"
+#include "src/engine/voxel_mesh.hpp"
+#include "src/engine/live_memory.hpp"
 #include "src/main.hpp"
 #include "src/game.hpp"
 #include "src/net.hpp"
@@ -11,8 +16,10 @@
 #include "src/ui/MainMenu.hpp"
 #include "src/interface/interface.hpp"
 #include "src/interface/consolecommand.hpp"
+#include "src/magic/magic.hpp"
 #ifdef __PPU__
 #include <sys/process.h>
+#include <sys/systime.h>
 #endif
 #include <climits>
 #include <cstdio>
@@ -134,7 +141,46 @@ static_assert(accepts("/cheats 0") && accepts("/cheats 1") && !accepts("/cheats 
 static_assert(!accepts("/cheats") && !accepts("/cheats 01") && !accepts("/cheats 1;god"));
 static_assert(!accepts("/svflags 1") && !accepts("/god;quit") && !accepts("/mana 1"));
 static_assert(!accepts("/fov  50") && !accepts("/fps 030") && !accepts("/status\n"));
+#ifdef BARONY_PS3_DEBUG_PROFILE
+unsigned poolSamples = 0, poolMicros = 0, slowestPoolMicros = 0;
+#endif
+void samplePools(PoolStats& p) {
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__)
+    const auto before = sysGetSystemTime();
+#endif
+    // Only read fixed-size counters. Walking Newlib's free lists here would
+    // take the allocator lock and compete with the loading and audio threads.
+    const auto& images = ui::images.stats();
+    const auto& text = ui::text.stats();
+    p.images = images.cpu;
+    p.text = text.cpu;
+    p.names = images.names + text.names;
+    p.voxels = voxels::store.stats().resident;
+    p.entities = memory::entityBytes();
+    p.stats = memory::statBytes();
+    p.map = ::map.tiles ? ::map.width * ::map.height * MAPLAYERS * sizeof(*::map.tiles) : 0;
+    p.spells = AOEIndicators_t::residentPixels;
+    p.audio = audio::effectBankBytes();
+    p.saves = storage::workspaceBytes();
+    p.rimages = images.rsx;
+    p.rtext = text.rsx;
+    p.valid = true;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__)
+    const unsigned elapsed = unsigned(sysGetSystemTime() - before);
+    ++poolSamples;
+    poolMicros += elapsed;
+    if (elapsed > slowestPoolMicros) slowestPoolMicros = elapsed;
+#endif
+}
 } // namespace
+
+#ifdef BARONY_PS3_DEBUG_PROFILE
+void reportPoolTimes() {
+    if (poolSamples)
+        std::printf("BNY_POOLS samples=%u total_us=%u max_us=%u\n",
+                    poolSamples, poolMicros, slowestPoolMicros);
+}
+#endif
 
 void sample(GameStats& out) {
     out = {};
@@ -159,7 +205,9 @@ void sample(GameStats& out) {
 #endif
     std::snprintf(out.state, sizeof out.state, "%s", state());
     // Loading can replace map storage and the actor lists asynchronously.
-    if (!initialized || loading || loadnextlevel || intro) return;
+    if (!initialized || loading || loadnextlevel) return;
+    samplePools(out.pools);
+    if (intro) return;
     out.level = currentlevel;
     out.seed = mapseed;
     out.secret = secretlevel;

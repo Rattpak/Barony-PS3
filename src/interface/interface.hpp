@@ -16,6 +16,9 @@
 #include "../draw.hpp"
 #include "../ui/Frame.hpp"
 #include "../items.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/ui/enemy_bar_state.hpp"
+#endif
 
 class Item;
 
@@ -182,9 +185,14 @@ public:
 		real_t worldZ = 0.0;
 		real_t screenDistance = 0.0;
 		TempTexture* worldTexture = nullptr;
+#ifdef BARONY_PS3
+		barony::ui::EnemyBarState barState;
+		SDL_Surface* blitEnemyBarStatusEffects(const int player, bool* failed);
+#else
 		SDL_Surface* worldSurfaceSprite = nullptr;
 		SDL_Surface* worldSurfaceSpriteStatusEffects = nullptr;
 		SDL_Surface* blitEnemyBarStatusEffects(const int player);
+#endif
 		SDL_Surface* blitEnemyBar(const int player, SDL_Surface* statusEffectSprite);
 		void updateWorldCoordinates();
 	};

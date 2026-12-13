@@ -37,7 +37,7 @@ class FilePS3 final : public FileBase {
                 if (status != Result::ok) {
                     if (status != Result::missing)
                         printlog("[storage] read '%s': %s", path, description(status));
-                    errno = status == Result::missing ? ENOENT : EIO;
+                    errno = status == Result::missing ? ENOENT : status == Result::noMemory ? ENOMEM : EIO;
                     return nullptr;
                 }
                 file->length = file->payload.size();
@@ -91,7 +91,7 @@ class FilePS3 final : public FileBase {
             Result status = barony::storage::write(path.c_str(), payload, profileTimestamp);
             if (status != Result::ok) {
                 printlog("[storage] write '%s': %s", path.c_str(), description(status));
-                errno = status == Result::noSpace ? ENOSPC : EIO;
+                errno = status == Result::noSpace ? ENOSPC : status == Result::noMemory ? ENOMEM : EIO;
                 failed = true;
             }
         }
@@ -126,6 +126,7 @@ public:
         try {
             if (end > length) payload.resize(end);
         } catch (const std::bad_alloc&) {
+            errno = ENOMEM;
             failed = true;
             return 0;
         }

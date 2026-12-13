@@ -9,6 +9,7 @@
 #include "Image.hpp"
 #include "Text.hpp"
 #include <cassert>
+#include <cstring>
 #if defined(BARONY_PS3) || defined(BARONY_HOST_SCENARIO)
 #include "platform/ps3/pad/keyboard_ui.hpp"
 #endif
@@ -824,6 +825,16 @@ void Field::reflowTextToFit(const int characterOffset, bool check) {
 	}
 
     if (check) {
+#ifdef BARONY_PS3
+        // Use the same outline-aware measurement as reflowTextLine. The
+        // unwrapped description can be much wider than any visible line.
+        if (text[0] && !std::strchr(text, Text::fontBreak)) {
+            auto* face = Font::get(font.c_str());
+            int width = 0;
+            if (face && face->sizeText(text, &width, nullptr) == 0 && width <= getSize().w)
+                return;
+        } else
+#endif
         if (auto getText = Text::get(text, font.c_str(), textColor, outlineColor)) {
             if (getText->getWidth() <= (getSize().w)) {
                 // no work to do
@@ -923,7 +934,16 @@ void Field::reflowTextToFit(const int characterOffset, bool check) {
 }
 
 int Field::getNumTextLines() const {
+#ifdef BARONY_PS3
+	// Text::get also rasterizes and uploads the whole string on a miss.
+	// Fields already draw each line separately, including on the skill sheet.
+	int lines = 1;
+	for (const char* c = text; c && *c && *c != Text::fontBreak; ++c)
+		if (*c == '\n') ++lines;
+	return lines;
+#else
 	return Text::get(text, font.c_str(), textColor, outlineColor)->getNumTextLines();
+#endif
 }
 
 SDL_Rect Field::getAbsoluteSize() const

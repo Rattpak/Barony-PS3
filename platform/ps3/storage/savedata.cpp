@@ -42,13 +42,54 @@ void (*pump)(bool) = nullptr;
 #if !defined(BARONY_DEBUG_FILE_BANKS) && !defined(BARONY_SAVEDATA_TEST)
 sys_ppu_thread_t mainThread = 0;
 bool mainThreadKnown = false;
+
+// All sysSave operations share the serialized journal gate. Reserve the
+// service workspace once, before the game heap can consume the last 5 MiB
+// of LV2 memory. The service borrows this handle until its blocking call
+// returns. It never owns the container.
+sys_mem_container_t saveContainer{};
+constexpr unsigned saveWorkspaceSize = 5 * 1024 * 1024;
+std::atomic<bool> reserved{false};
+bool reserveSaveMemory() noexcept {
+    if (reserved) return true;
+    const auto rc = sysMemContainerCreate(&saveContainer, saveWorkspaceSize);
+    BNY_SAVE_TRACE("container rc=%08x\n", unsigned(rc));
+    if (rc) {
+        std::printf("[storage] cannot reserve 5 MiB for savedata rc=%08x\n", unsigned(rc));
+        return false;
+    }
+    reserved = true;
+    return true;
+}
+bool releaseSaveMemory() noexcept {
+    if (!reserved) return true;
+    const auto rc = sysMemContainerDestroy(saveContainer);
+    if (rc) {
+        std::printf("[storage] cannot release savedata memory rc=%08x\n", unsigned(rc));
+        return false;
+    }
+    reserved = false;
+    return true;
+}
 #endif
 }
+#ifdef BARONY_PS3_POOL_STATS
+unsigned workspaceBytes() noexcept {
+#if defined(BARONY_DEBUG_FILE_BANKS) || defined(BARONY_SAVEDATA_TEST)
+    return 0;
+#else
+    return reserved.load(std::memory_order_relaxed) ? saveWorkspaceSize : 0;
+#endif
+}
+#endif
 void setWaitPump(void (*present)(bool)) noexcept {
 #if defined(BARONY_PS3) || defined(BARONY_SAVEDATA_TEST)
-    if (!present) drainTitleWrites();
+    // Never release a workspace while a worker still uses it.
+    if (!present && drainTitleWrites() == Result::busy) return;
 #endif
 #if !defined(BARONY_DEBUG_FILE_BANKS) && !defined(BARONY_SAVEDATA_TEST)
+    if (present) reserveSaveMemory();
+    else releaseSaveMemory();
     // Failed registration must not enable the unregistered fallback,
     // which polls sysutil on the thread making the request.
     mainThreadKnown = present && sysThreadGetId(&mainThread) == 0;
@@ -495,15 +536,14 @@ struct Request : Transfer {
         self.file(*cb, *in, *out);
     }
     void invoke(sys_mem_container_t container) {
-        std::unique_ptr<sysSaveFileStatus[]> listing(new (std::nothrow) sysSaveFileStatus[maxFiles]{});
-        if (!listing) {
-            result = Result::noMemory;
-            return;
-        }
+        // One blocking service request at a time. Keep the fixed 23 KiB
+        // listing off both the general heap and the worker's small stack.
+        static sysSaveFileStatus listing[maxFiles];
+        std::memset(listing, 0, sizeof(listing));
         sysSaveBufferSettings settings{};
         settings.maxFiles = maxFiles;
-        settings.bufferSize = maxFiles * sizeof(sysSaveFileStatus);
-        settings.buffer = listing.get();
+        settings.bufferSize = sizeof(listing);
+        settings.buffer = listing;
         const auto op = payload ? sysSaveAutoSave2 : sysSaveAutoLoad2;
         BNY_SAVE_TRACE("invoke %s key=%u\n", payload ? "save" : "load", unsigned(key));
         const u32 code = static_cast<u32>(op(SYS_SAVE_CURRENT_VERSION, directory,
@@ -526,13 +566,12 @@ struct Request : Transfer {
     static void worker(void* arg) {
         auto& self = *static_cast<Request*>(arg);
         BNY_SAVE_TRACE("worker start\n");
-        sys_mem_container_t container;
-        const auto created = sysMemContainerCreate(&container, 5 * 1024 * 1024);
-        BNY_SAVE_TRACE("container rc=%08x\n", unsigned(created));
-        if (created) self.result = Result::noMemory;
+        // Retry a failed boot reservation. Standalone callers without a
+        // registered pump still release their temporary container here.
+        if (!reserveSaveMemory()) self.result = Result::noMemory;
         else {
-            self.invoke(container);
-            if (sysMemContainerDestroy(container)) self.result = Result::io;
+            self.invoke(saveContainer);
+            if (!pump && !releaseSaveMemory()) self.result = Result::io;
         }
         BNY_SAVE_TRACE("worker exit %s\n", description(self.result));
         self.stopped.store(true, std::memory_order_release);
@@ -564,7 +603,10 @@ struct Request : Transfer {
         sys_ppu_thread_t thread;
         const auto created = sysThreadCreate(&thread, worker, this, 1002, 128 * 1024, THREAD_JOINABLE, title);
         BNY_SAVE_TRACE("thread rc=%08x\n", unsigned(created));
-        if (created) return Result::noMemory;
+        if (created) {
+            std::printf("[storage] cannot start savedata worker rc=%08x\n", unsigned(created));
+            return Result::noMemory;
+        }
         // During async initialization the main thread owns system
         // callbacks and draws its own loading screen.
         sys_ppu_thread_t self = 0;

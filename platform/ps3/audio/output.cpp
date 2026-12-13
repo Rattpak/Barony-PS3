@@ -1,4 +1,5 @@
 #include "output.hpp"
+#include "limiter.hpp"
 #include <audio/audio.h>
 #include <sys/thread.h>
 #include <sys/systime.h>
@@ -46,6 +47,7 @@ struct Output {
         auto& out = *static_cast<Output*>(data);
         const auto* cursor = reinterpret_cast<const volatile u64*>(uintptr_t(out.config.readIndex));
         alignas(128) float scratch[samples];
+        StereoLimiter<frames> limiter;
         unsigned previous = blocks;
         u64 last = 0;
         while (!out.stop.load()) {
@@ -78,6 +80,7 @@ struct Output {
             std::memset(out.block(index+2), 0, blockBytes);
             std::memset(scratch, 0, blockBytes);
             out.render(scratch, frames);
+            limiter.process(scratch);
             if (out.stop.load()) break;
             if (sysGetSystemTime()-start >= blockUs || *cursor != current) {
                 out.missed.fetch_add(1);

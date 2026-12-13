@@ -14,8 +14,15 @@
 void printlog(const char*, ...) {}
 
 namespace barony::storage::detail {
+// The synthetic FileIO device runs synchronously. The separate native wait
+// fixture exercises the threaded implementation and its LV2 reservation.
+bool foregroundThread() noexcept { return false; }
+bool startProfileWorker(void (*)()) noexcept { return false; }
+bool joinProfileWorker() noexcept { return true; }
+
 struct Memory final : Device {
     bool full = false;
+    bool outOfMemory = false;
     bool failRead = false;
     Pair pair;
     Result fetch(Key, Pair& out) override {
@@ -28,6 +35,7 @@ struct Memory final : Device {
     }
     Result store(Key, unsigned index, const Bytes& value, bool mirror) override {
         if (full) return Result::noSpace;
+        if (outOfMemory) return Result::noMemory;
         pair[index] = value;
         if (mirror) pair[1 - index] = value;
         return Result::ok;
@@ -160,7 +168,9 @@ int main(int argc, char** argv) {
     CHECK(detail::media.failRead && detail::media.pair == live);
     detail::discardCachedReads();
     changed.level = 77;
+    errno = 0;
     CHECK(!FileHelper::readObject(path, changed));
+    CHECK(errno == ENOMEM);
     CHECK(!detail::media.failRead);
     CHECK(!FileHelper::writeProfile(path, changed, 9) && detail::media.pair == live);
     CHECK(erase(path) == Result::io && detail::media.pair == live);
@@ -175,6 +185,12 @@ int main(int argc, char** argv) {
     CHECK(!FileHelper::writeProfile(path, changed, 20));
     CHECK(errno == ENOSPC);
     detail::media.full = false;
+    detail::media.outOfMemory = true;
+    errno = 0;
+    CHECK(!FileHelper::writeProfile(path, changed, 21));
+    CHECK(errno == ENOMEM && detail::media.pair == live);
+    detail::media.outOfMemory = false;
+    std::puts("PASS read and write ENOMEM distinct from disk full, previous save intact");
     std::time_t stamp = 0;
     CHECK(FileHelper::readProfile(path, changed, stamp));
     CHECK(stamp == 0x12345678 && header.seed == changed.seed && header.key == changed.key);

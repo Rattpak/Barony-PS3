@@ -6,6 +6,12 @@
 #ifdef BARONY_PS3
 #include "Text.hpp"
 #include "platform/ps3/game.hpp"
+#include "platform/ps3/content/index.h"
+#include "platform/ps3/render.hpp"
+#include "platform/ps3/ui/backdrop.hpp"
+#ifdef BARONY_PS3_DEBUG_PROFILE
+#include "platform/ps3/debug_marker.hpp"
+#endif
 #endif
 
 #include "../main.hpp"
@@ -134,6 +140,76 @@ static void baseCreateLoadingScreen(real_t progress, const char* background_imag
 	//label->setText(Language::get(709));
 }
 
+#ifdef BARONY_PS3
+namespace {
+GLuint backgroundTexture = 0;
+void releaseBackground() {
+	if (backgroundTexture) {
+		glDeleteTextures(1, &backgroundTexture);
+		backgroundTexture = 0;
+	}
+}
+
+void loadBackground(const char* name) {
+	using B = barony::ui::Backdrop;
+	releaseBackground();
+	const char* relative = name[0] == '#' ? name + 1 : name;
+	char path[1024];
+	const int len = std::snprintf(path, sizeof path, "%s%s", BASE_DATA_DIR, relative);
+	if (len < 0 || size_t(len) >= sizeof path ||
+		barony_lookup(path, path, sizeof path, nullptr) != BARONY_FILE) {
+		printlog("[Loading] Missing backdrop %s", relative);
+		return;
+	}
+	auto* file = std::fopen(path, "rb");
+	if (!file) {
+		printlog("[Loading] Could not open %s", relative);
+		return;
+	}
+	// This texture has no CPU readers. Populate it before the first draw,
+	// then use the normal image shader, blending and deferred release.
+	const auto handle = barony::gpu::upload(B::width, B::height, nullptr, 0);
+	const bool loaded = handle && B::decode(file, [handle](int y, const unsigned char* pixels) {
+		return barony::gpu::update(handle, {0, y, B::width, B::rows}, pixels, B::stride);
+	});
+	std::fclose(file);
+	if (!loaded) {
+		if (handle) barony::gpu::release(handle);
+		printlog("[Loading] Could not stream %s", relative);
+		return; // The loading bar and caption are independent of the picture.
+	}
+	glGenTextures(1, &backgroundTexture);
+	glBindTexture(GL_TEXTURE_2D, backgroundTexture);
+	auto* texture = barony::render::findTexture(backgroundTexture);
+	texture->w = B::width;
+	texture->h = B::height;
+	texture->device = handle;
+	texture->linear = true;
+	texture->repeat = false;
+	printlog("[Loading] Ready %s", relative);
+}
+
+void drawBackground(const SDL_Rect& viewport, Uint32 tint) {
+	using B = barony::ui::Backdrop;
+	if (backgroundTexture)
+		Image::draw(backgroundTexture, B::width, B::height, nullptr, viewport, viewport, tint);
+}
+
+unsigned selectBackground(unsigned next) {
+#ifdef BARONY_PS3_DEBUG_PROFILE
+	static const bool replay = [] {
+		auto* file = std::fopen("/app_home/transition-probe.txt", "rb");
+		const bool enabled = barony::debug::requested(file);
+		if (file) std::fclose(file);
+		return enabled;
+	}();
+	if (replay && currentlevel == 6) return 3;
+#endif
+	return next;
+}
+}
+#endif
+
 static constexpr const char* backdrops[] = {
 	"#images/ui/LoadingScreen/backdrop0.png",
 	"#images/ui/LoadingScreen/backdrop1.png",
@@ -161,7 +237,7 @@ void drawTransition(int percent, Uint8 alpha) {
 	auto draw = [&](const char* name, SDL_Rect rect, const SDL_Rect* src = nullptr) {
 		if (auto image = Image::get(name)) image->drawColor(src, rect, viewport, tint);
 	};
-	draw(backdrops[backdrop], viewport);
+	drawBackground(viewport, tint);
 	// Leave the lower-right corner clear for the profile activity toast.
 	constexpr int x = 56, y = 400;
 	draw("images/ui/LoadingScreen/LoadingBar/UI_Loading_Bar_BodyUnder_00.png", {x, y, 1132, 190});
@@ -193,8 +269,9 @@ void presentLevelTransition(int percent) {
 	barony::platform::setDeathCamera(false);
 	if (!initialized || !mainloop) return;
 	// Do not change the game's random stream to choose a loading screen.
-	if (!percent && !transitionActive) {
-		backdrop = (backdrop + 1) % std::size(backdrops);
+	if (!transitionActive) {
+		if (!percent) backdrop = selectBackground((backdrop + 1) % std::size(backdrops));
+		loadBackground(backdrops[backdrop]);
 	}
 	transitionActive = true;
 	const bool wasLoading = loading;
@@ -208,7 +285,10 @@ void presentLevelTransition(int percent) {
 bool drawLevelTransitionFade() {
 	// The first HUD frame can be expensive. Fade from the artwork instead
 	// of presenting the fully black frame left behind by the menu fade.
-	if (fadeout || fadealpha <= 0) transitionActive = false;
+	if (fadeout || fadealpha <= 0) {
+		releaseBackground();
+		transitionActive = false;
+	}
 	if (!transitionActive) return false;
 	drawTransition(100, fadealpha);
 	return true;

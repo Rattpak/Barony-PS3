@@ -1,6 +1,23 @@
 # PS3 changelog
 
-## Unreleased
+## 1.10
+
+- Added a [Memory tab](tools/ps3/devtool/README.md#memory-pools) to the PC dev tool. It shows current usage, session peaks and changes since entering the floor. You can set warnings for individual pools.
+- Added memory snapshots to the log at floor changes and when free XDR runs low.
+- Preloaded the level-up banner with the rest of the HUD.
+
+## 1.09
+
+- Reused enemy health bar textures and spell indicator images to prevent memory growth during combat.
+- Reserved 5 MiB at startup so the PS3 save service can still read and write profiles when memory runs low.
+- Added free XDR and RSX usage to the PC log at floor changes, with warnings at 12 MiB and 5 MiB of free XDR.
+
+## 1.08
+
+- Loaded level artwork in small strips to reduce peak memory use during floor changes.
+- Prepared the skills panel and its text before the opening animation.
+- Reduced pathfinding and visibility checks in crowds. Reused speech bubbles and skipped redundant health bar updates.
+- Buffered active sounds before opening new effects, added more channels for nearby sounds and limited loud stereo peaks.
 
 - Added a [Network tab](tools/ps3/devtool/README.md#join-a-friends-pc-game-over-zerotier) to the PC dev tool. It can relay a PS3 Direct Connect session to a PC hosting a LAN game over ZeroTier.
 

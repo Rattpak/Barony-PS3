@@ -5,18 +5,24 @@ import math
 from queue import Empty, Queue
 import time
 
-from bridge import PS3, validate
+from bridge import MIB, PS3, validate
 
 
 def sample(n):
     wave = math.sin(n * .15) + .35 * math.sin(n * .69)
     fps = round(27.6 + 1.65 * wave - (5.6 if n % 61 in (14, 15) else 0), 1)
+    images = int((11 + wave * .4) * MIB)
+    text = int((5.4 + wave * .85) * MIB)
+    pools = dict(images=images, text=text, names=458752, voxels=17*MIB,
+                 entities=int((7 + wave * .3) * MIB), stats=1253376,
+                 map=49152, spells=n % 4 * 32768, audio=8650752, saves=5*MIB,
+                 rimages=images, rtext=text)
     return dict(state="playing", build="development", map="The Mines", region="Mines", level=3,
                 seed=371970, ticks=n * 25, secret=0, cheats=1, hp=32, max_hp=40, mp=17, max_mp=20,
                 fps=fps, ms=round(1000 / fps, 1), max_ms=round(1080 / fps + 3 + wave, 1),
                 frame=n * 14, drops=0, xdr_free=64102400 + int(wave * 1500000),
                 xdr_total=227540992, rsx_used=176160768, rsx_total=249561088,
-                textures=87883776, spu_jobs=0, draws=19348 * n, triangles=1126580 * n,
+                textures=87883776, pools=pools, spu_jobs=0, draws=19348 * n, triangles=1126580 * n,
                 uploads=574 * n, waits=42 * n, wait_us=38240 * n)
 
 
@@ -38,6 +44,7 @@ def simulate(bridge, stop):
                   "Audio stream ready · 48 kHz stereo", "Room visibility updated",
                   "Inventory opened", "Inventory closed", "Autosave complete"))
     with bridge.lock:
+        bridge.load_limits()
         bridge.send = incoming.put
         start = time.monotonic()
         for n in range(1, 122):

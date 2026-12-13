@@ -1840,6 +1840,10 @@ Entity* findEntityInLine( Entity* my, real_t x1, real_t y1, real_t angle, int en
 	}
 	int originx = static_cast<int>(my->x) >> 4;
 	int originy = static_cast<int>(my->y) >> 4;
+#ifdef BARONY_PS3
+	Stat* myStats = my->getStats();
+	quadrant = angle < PI / 2 ? 2 : angle < PI ? 1 : angle < 3 * (PI / 2) ? 4 : 3;
+#else
 	std::vector<list_t*> entLists; // stores the possible entities to look through depending on the quadrant.
 	// start search from 1 tile behind facing direction in x/y position, extending to the edge of the map in the facing direction.
 
@@ -1928,6 +1932,7 @@ Entity* findEntityInLine( Entity* my, real_t x1, real_t y1, real_t angle, int en
 		entLists.clear();
 		entLists.push_back(entityListToUse);
 	}
+#endif
 
 	bool adjust = false;
 	if ( angle >= PI / 2 && angle < 3 * (PI / 2) )
@@ -1957,9 +1962,19 @@ Entity* findEntityInLine( Entity* my, real_t x1, real_t y1, real_t angle, int en
 			|| myStats->type == FLAME_ELEMENTAL
 			);
 
+#ifdef BARONY_PS3
+	// A monster can issue several sight checks per target. Visit the same
+	// tile lists in order without first copying a quadrant into a vector.
+	const bool left = quadrant == 1 || quadrant == 4;
+	const bool up = quadrant == 3 || quadrant == 4;
+	const real_t rayX = fabs(cos(angle)), rayY = fabs(sin(angle));
+	auto scan = [&](list_t* currentList)
+	{
+#else
 	for ( std::vector<list_t*>::iterator it = entLists.begin(); it != entLists.end(); ++it )
 	{
 		list_t* currentList = *it;
+#endif
 		for ( node = currentList->first; node != nullptr; node = node->next )
 		{
 			Entity* entity = (Entity*)node->element;
@@ -2067,6 +2082,22 @@ Entity* findEntityInLine( Entity* my, real_t x1, real_t y1, real_t angle, int en
 				}
 			}
 
+#ifdef BARONY_PS3
+			// Conservative rejection only. For a box wholly in front of both
+			// axes the two corner angles bound its projection onto the ray's
+			// normal. Keep the original atan2 test on edges and near misses.
+			const real_t dx = left ? x1 - entity->x : entity->x - x1;
+			const real_t dy = up ? y1 - entity->y : entity->y - y1;
+			if ( dx > lowestDist + 1e-6 || dy > lowestDist + 1e-6 )
+			{
+				continue;
+			}
+			if ( dx > sizex && dy > sizey && sizex >= 0 && sizey >= 0
+				&& fabs(dx * rayY - dy * rayX) > sizex * rayY + sizey * rayX + 1e-6 )
+			{
+				continue;
+			}
+#endif
 			if ( quadrant == 2 || quadrant == 4 )
 			{
 				// upper right and lower left
@@ -2238,7 +2269,48 @@ Entity* findEntityInLine( Entity* my, real_t x1, real_t y1, real_t angle, int en
 				}
 			}
 		}
+#ifdef BARONY_PS3
+	};
+	if ( entityListToUse || multiplayer == CLIENT )
+	{
+		scan(entityListToUse ? entityListToUse : map.entities);
+		return result;
 	}
+	const int width = map.width, height = map.height;
+	const int firstX = left ? std::min(width - 1, originx + 1) : std::max(0, originx - 1);
+	const int firstY = up ? std::min(height - 1, originy + 1) : std::max(0, originy - 1);
+	const int stepX = left ? -1 : 1, stepY = up ? -1 : 1;
+	if ( target && !(entities & (LINETRACE_TELEKINESIS | LINETRACE_TOOLTIP_INTERACT)) )
+	{
+		// The target may have moved before its grid entry was updated. Only
+		// narrow the search if it is actually present on its current tile.
+		const int tx = static_cast<int>(target->x) >> 4;
+		const int ty = static_cast<int>(target->y) >> 4;
+		if ( tx >= 0 && tx < width && ty >= 0 && ty < height )
+		{
+			auto* tile = &TileEntityList.gridEntities[tx][ty];
+			for ( auto* entry = tile->first; entry; entry = entry->next )
+			{
+				if ( entry->element != target ) continue;
+				if ( (left ? tx <= firstX : tx >= firstX) && (up ? ty <= firstY : ty >= firstY) )
+				{
+					scan(tile);
+				}
+				return result;
+			}
+		}
+	}
+	for ( int ix = firstX; ix >= 0 && ix < width; ix += stepX )
+	{
+		for ( int iy = firstY; iy >= 0 && iy < height; iy += stepY )
+		{
+			auto* tile = &TileEntityList.gridEntities[ix][iy];
+			if ( tile->first ) scan(tile);
+		}
+	}
+#else
+	}
+#endif
 	//std::chrono::high_resolution_clock::time_point t2 = std::chrono::high_resolution_clock::now();
 	//messagePlayer(0, "%lld", std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1));
 	return result;

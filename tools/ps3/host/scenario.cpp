@@ -23,9 +23,15 @@
 #include "platform/ps3/pad/controller.hpp"
 #include <chrono>
 #ifdef BARONY_PS3_DEBUG_PROFILE
+#include "combat_probe.hpp"
+#include "platform/ps3/debug_marker.hpp"
 #include "platform/ps3/game.hpp"
 #include "platform/ps3/metrics/engine.hpp"
 #include "platform/ps3/metrics/metrics.hpp"
+#ifdef BARONY_PS3_CONTENT_INDEX
+#include "platform/ps3/content/index.h"
+#include "platform/ps3/ui/item_prefetch.hpp"
+#endif
 #include "traversal.hpp"
 #else
 #include "glyphs.hpp"
@@ -481,6 +487,177 @@ Uint32 hashTiles() {
     }
     return hash;
 }
+#ifdef BARONY_PS3_DEBUG_PROFILE
+// Opt-in walk variant for an isolated copy of a single-player save. Use
+// the real skills UI and level loader, without timed screenshot readbacks.
+struct TransitionProbe {
+    bool enabled = false;
+    CombatProbe combat;
+    std::string button;
+    Uint32 sourceSeed = 0;
+    enum Phase { Baseline, Opening, Skills, Closing, Loading, Destination } phase = Baseline;
+    bool reopened = false;
+    bool stressBars = false;
+    unsigned bars = 0;
+    Clock::time_point started{};
+    unsigned frame = 0, samples = 0;
+
+    void selectSave() {
+        if (button.empty()) {
+#if !defined(BARONY_NATIVE_GAME) && !defined(NDEBUG)
+            if (auto* f = std::fopen("/app_home/bar-probe.txt", "rb")) {
+                stressBars = barony::debug::requested(f);
+                std::fclose(f);
+            }
+#endif
+            for (int i = 0; i < SAVE_GAMES_MAX; ++i) {
+                if (!saveGameExists(true, i)) continue;
+                const auto info = getSaveGameInfo(true, i);
+                if (info.gamekey != seed) continue;
+                if (!button.empty()) return fail("probe_ambiguous_save");
+                button = "savegame" + std::to_string(i);
+                walk.first = info.dungeon_lvl;
+                sourceSeed = info.mapseed;
+            }
+            if (button.empty()) return fail("probe_missing_save");
+        }
+        press("subwindow", button.c_str(), Step::Confirm);
+    }
+
+    void start(Phase next) {
+        phase = next;
+        samples = 0;
+        started = Clock::now();
+        frame = barony::metrics::detail::recorder.frameNumber();
+    }
+
+    bool sample(const char* event, unsigned count) {
+        const auto now = Clock::now();
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - started).count();
+        if (us < 1000000) return false;
+        const unsigned current = barony::metrics::detail::recorder.frameNumber();
+        char info[192];
+        snprintf(info, sizeof info, "event=%s lv=%d seed=%u a=%u f=%u us=%llu fps10=%u",
+            event, currentlevel, unsigned(mapseed), unsigned(list_Size(&stats[0]->FOLLOWERS)),
+            current - frame, (unsigned long long)us, unsigned((current - frame) * 10000000ull / us));
+        barony::platform::milestone("progress", true, info);
+        started = now;
+        frame = current;
+        return ++samples >= count;
+    }
+
+    void update() {
+        if (phase == Loading && (loading || loadnextlevel || fadealpha || currentlevel == walk.first)) return;
+        const bool landed = phase == Loading || phase == Destination;
+        if (intro || loading || secretlevel || multiplayer != SINGLE || splitscreen || uniqueGameKey != seed ||
+            currentlevel != walk.first + int(landed) || (!landed && mapseed != sourceSeed) ||
+            !players[0] || !players[0]->entity || !stats[0] || stats[0]->HP <= 0 ||
+            !map.width || !map.height || !map.tiles || !map.entities->first) return fail("probe_floor");
+        auto& sheet = players[0]->skillSheet;
+        switch (phase) {
+        case Baseline:
+            if (started == Clock::time_point{}) start(Baseline);
+            if (!sample("baseline", 1)) return;
+            start(Opening);
+            sheet.openSkillSheet();
+            break;
+        case Opening:
+        case Skills:
+            if (!sheet.bSkillSheetOpen) return fail("probe_closed");
+            if (!sheet.skillFrame || sheet.skillFrame->isDisabled() || sheet.skillFrame->isInvisible() ||
+                !sheet.bSkillSheetEntryLoaded || sheet.skillsFadeInAnimationY < 0.999) {
+                if (phase == Skills || Clock::now() - started > std::chrono::seconds(5))
+                    return fail("probe_hidden");
+                return;
+            }
+            if (phase == Opening) {
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
+                const unsigned current = barony::metrics::detail::recorder.frameNumber();
+                char info[128];
+                snprintf(info, sizeof info, "slide=%s start=%u f=%u us=%llu",
+                    reopened ? "repeat" : "first", frame, current - frame, (unsigned long long)us);
+                barony::platform::milestone("progress", true, info);
+                if (reopened) {
+                    sheet.closeSkillSheet();
+                    start(Closing);
+                    break;
+                }
+                start(Skills);
+            }
+            if (!sample("skills", 2)) return;
+            sheet.closeSkillSheet();
+            start(Closing);
+            break;
+        case Closing:
+            if (sheet.bSkillSheetOpen || !players[0]->shootmode || gamePaused) return fail("probe_close");
+            if (!reopened) {
+                // Let the closed sheet actually reset the slide before retrying.
+                if (sheet.skillsFadeInAnimationY > 0.0 ||
+                    barony::metrics::detail::recorder.frameNumber() - frame < 6) return;
+                reopened = true;
+                start(Opening);
+                sheet.openSkillSheet();
+                break;
+            }
+            if (stressBars) {
+                // Exercise the actual world-bar compositor without changing
+                // any actor or inserting a synthetic bar into the active list.
+                auto& hud = players[0]->hud;
+                if (!hud.enemyBarFrame) return fail("probe_no_bar");
+                if (!bars) barony::platform::memory("progress");
+                for (unsigned i = 0; i < 8; ++i) {
+                    const int hp = 100 + 3 * (bars % 256);
+                    const int prior = hp + 12 * (1 + bars / 256);
+                    EnemyHPDamageBarHandler::EnemyHPDetails bar(
+                        players[0]->entity->getUID(), hp, 1000, prior, "Slime", false);
+                    bar.animator.foregroundValue = hp;
+                    bar.animator.backgroundValue = prior;
+                    bar.animator.animateTicks = ticks;
+                    hud.updateEnemyBar2(hud.enemyBarFrame, &bar);
+                    if (!bar.worldTexture || !bar.barState.valid) return fail("probe_bar_upload");
+                    ++bars;
+                }
+                if (!(bars % 512)) barony::platform::memory("progress");
+                if (bars < 1536) break;
+#ifdef BARONY_PS3_CONTENT_INDEX
+                // Check the queued bytes without decoding or warming the live texture.
+                const char* key = "images/ui/HUD/lvluptext.png";
+                const char* root = PHYSFS_getRealDir(key);
+                char path[256];
+                std::uint32_t size = 0;
+                const int n = root ? std::snprintf(path, sizeof path, "%s/%s", root, key) : 0;
+                if (n <= 0 || n >= int(sizeof path) ||
+                    barony_lookup(path, path, sizeof path, &size) != BARONY_FILE ||
+                    !size || barony::ui::hudIcons.find(path).size != size)
+                    return fail("probe_levelup_prefetch");
+#endif
+                barony::platform::milestone("progress", true, "event=bars updates=1536");
+            }
+            barony::platform::milestone("progress", true, "event=descend");
+            loadnextlevel = true;
+            start(Loading);
+            break;
+        case Loading:
+            floorHash = hashTiles();
+            barony::platform::milestone("progress", true, "event=arrived");
+            start(Destination);
+            break;
+        case Destination:
+            if (gamePaused || fadealpha || loadnextlevel) return fail("probe_interrupted");
+            if (combat.active) {
+                const auto previous = samples;
+                const bool done = sample("combat", 4);
+                if (samples != previous) combat.report();
+                if (done) advance(Step::Quit);
+            } else if (sample("destination", 2)) {
+                if (combat.begin()) start(Destination);
+                else advance(Step::Quit);
+            }
+            break;
+        }
+    }
+} probe;
+#endif
 #include "lan.hpp"
 }
 
@@ -488,6 +665,12 @@ bool begin() {
 #ifdef BARONY_PS3_DEBUG_PROFILE
     seed=barony::platform::testSeed();
     phase=barony::platform::testName();
+    if (phase == "walk") {
+        if (auto* marker = std::fopen("/app_home/transition-probe.txt", "rb")) {
+            probe.enabled = barony::debug::requested(marker);
+            std::fclose(marker);
+        }
+    }
     if (phase == "nativesave") phase = "floor";
     if (phase == "nativereload") phase = "reload";
     soak.configure(phase);
@@ -626,6 +809,9 @@ void afterFrame() {
     }
     if (step == Step::Walk) {
         if (!assigned()) return fail("walk_controller");
+#ifdef BARONY_PS3_DEBUG_PROFILE
+        if (probe.enabled) return probe.update();
+#endif
         const auto result = walk.update(port, [](const char* label) {
             if (!strcmp(label, "walk_floor")) {
                 floorHash = hashTiles();
@@ -732,6 +918,9 @@ void afterFrame() {
         runLan();
         break;
     case Step::Continue:
+#ifdef BARONY_PS3_DEBUG_PROFILE
+        if (probe.enabled) return probe.selectSave();
+#endif
         press("subwindow", "savegame0", Step::Confirm);
         break;
     case Step::Confirm:
@@ -958,6 +1147,13 @@ void afterFrame() {
         floorHash = hashTiles();
         if (resume) {
             if (soak.enabled && !soak.checkSlot(seed)) return fail("soak_resume_error");
+#ifdef BARONY_PS3_DEBUG_PROFILE
+            if (probe.enabled) {
+                log("probe_reload");
+                advance(Step::Walk);
+                break;
+            }
+#endif
             log("reload");
 #ifndef BARONY_PS3_DEBUG_PROFILE
             reloadTick = ticks;

@@ -2,6 +2,9 @@
 #include "profile.hpp"
 
 namespace barony::storage {
+#ifdef BARONY_PS3_POOL_STATS
+unsigned workspaceBytes() noexcept;
+#endif
 // Optional, read-only warmup. Normal readers still decide what to load.
 Result primeProgressReads() noexcept;
 

@@ -215,7 +215,10 @@ def check_playthrough(rows, log):
                          r"ready=(\d+) hits=(\d+)$", log, re.M)
     require(len(effects) == 1, "missing effect counters")
     accepted, dropped, ambient, ready, hits = map(int, effects[0])
-    require(accepted and ready == 22 and hits, "effect preload was not exercised")
+    bank = re.findall(r"^BNY_BANK_PLAYBACK direct=(\d+)$", log, re.M)
+    require(accepted and ready == (26 if bank else 22) and hits, "effect preload was not exercised")
+    if bank:
+        require(len(bank) == 1 and 0 < int(bank[0]) <= hits, "direct playback was not exercised")
     require(not dropped, "gameplay or interface effect dropped during the encounter")
     require(re.search(r"^BNY_AUDIO names=860 tracks=\d+ decoded=\d+ errors=0 blocks=[1-9]\d* late=0$",
                       log, re.M), "audio decoder or output error")

@@ -1410,6 +1410,7 @@ int deinitApp()
 	printlog("freeing ui resources...\n");
 #if defined(BARONY_PS3) && defined(BARONY_PS3_CONTENT_INDEX)
 	barony::ui::itemIcons.shutdown();
+	barony::ui::hudIcons.shutdown();
 #endif
 	Text::dumpCache();
 	Image::dumpCache();

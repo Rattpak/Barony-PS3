@@ -91,6 +91,46 @@ inline void warmFeedback() {
     }
 }
 
+// Prefetching the PNG file alone still leaves decoding and uploading the
+// large panels on the first few frames of the slide. Resolve the default
+// full-size sheet during HUD creation, with the widget's sampler flags.
+inline constexpr const char* skillPanels[] = {
+    "*#images/ui/SkillSheet/UI_Skills_Window_Left_04.png",
+    "*#images/ui/SkillSheet/UI_Skills_Window_Right_04.png",
+    "*#images/ui/SkillSheet/UI_Skills_Full_480x500.png",
+    "*#images/ui/SkillSheet/UI_Skills_Separator_00.png",
+    "*#images/ui/SkillSheet/UI_Skills_Eff_Full_88x28.png",
+    "*#images/ui/SkillSheet/UI_Skills_LegendBox_Full_448x58.png",
+    "*#images/ui/SkillSheet/UI_Skills_SkillSelector100_01.png",
+    "*#images/ui/SkillSheet/UI_Skills_SkillSelector100R_01.png",
+    "*#images/ui/SkillSheet/UI_Skills_Desc_Full_448x88.png",
+    "*#images/ui/SkillSheet/UI_Skills_Desc_Full_448x68.png",
+    "*#images/ui/SkillSheet/UI_Skills_Desc_Full_448x48.png",
+    "*#images/ui/SkillSheet/UI_Skills_Desc_Full_448x28.png",
+};
+
+template<class Sheet, class Bindings>
+inline void warmSkillArt(const Sheet& sheet, const Bindings& bindings,
+                         const std::string& left, const std::string& right) {
+    const auto warm = [](const char* key) {
+        if (key && *key) {
+            if (auto* image = Image::get(key)) (void)image->getSurf();
+        }
+    };
+    for (const auto* key : skillPanels) warm(key);
+    warm(("*#images/ui/SkillSheet/Icons2/UI_Skills_Left_Full_" + left + ".png").c_str());
+    warm(("*#images/ui/SkillSheet/Icons2/UI_Skills_Right_Full_" + right + ".png").c_str());
+    for (const auto& skill : sheet.skillEntries) warm(skill.statIconPath.c_str());
+    warm(sheet.iconBgPathExpert.c_str());
+    warm(sheet.iconBgPathLegend.c_str());
+    warm(sheet.iconBgSelectedPathDefault.c_str());
+    warm(sheet.iconBgSelectedPathNovice.c_str());
+    warm(sheet.iconBgSelectedPathExpert.c_str());
+    warm(sheet.iconBgSelectedPathLegend.c_str());
+    warm(bindings.getGlyphPathForBinding("MenuCancel").c_str());
+    warm(bindings.getGlyphPathForBinding("MenuScrollDown").c_str());
+}
+
 // First spell learn, mana use and skill gain can each request several
 // new images on adjacent frames. Preserve the exact sampler prefix of
 // each HUD widget. All these surfaces remain eligible for normal eviction.

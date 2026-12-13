@@ -107,6 +107,75 @@ function memory(id, used, total) {
   text(id+"_txt",caption);
   $(id).setAttribute("aria-valuetext",caption);
   $(id).title=valid ? mib(total-used)+" MiB free" : caption;
+  return valid;
+}
+
+function amount(bytes, signed=false) {
+  if(!Number.isFinite(bytes)) return "—";
+  const value=Math.abs(bytes), sign=bytes<0 ? "−" : signed && bytes>0 ? "+" : "";
+  return sign+(value<1024 ? fmt(value)+" B" : value<1048576 ?
+    fmt(value/1024,1)+" KiB" : fmt(value/1048576,2)+" MiB");
+}
+
+function showPools(data) {
+  const pools=data?.pools || [], stats=data?.stats || {};
+  const alerts=pools.filter(p=>p.alert).length;
+  visible("poolBadge",!!data?.online && alerts>0);
+  text("poolBadge",alerts);
+  if($("memoryPanel").hidden) return;
+  const xdr=memory("poolXdr",stats.xdr_total-stats.xdr_free,stats.xdr_total);
+  const rsx=memory("poolRsx",stats.rsx_used,stats.rsx_total);
+  text("poolXdrFree",xdr ? amount(stats.xdr_free)+" free" : null);
+  text("poolRsxFree",rsx ? amount(stats.rsx_total-stats.rsx_used)+" free" : null);
+  visible("poolTable",pools.length>0);
+  visible("poolNote",pools.length>0);
+  visible("poolEmpty",!pools.length);
+  if(!pools.length) {
+    text("poolStatus","");
+    text("poolEmpty",!stats.session ? "Waiting for telemetry." :
+      !data.online || ["loading","starting"].includes(stats.state) ? "Waiting for memory counters…" :
+      !Array.isArray(data.pools) ? "Restart the updated Barony Dev Tool to load pool tracking." :
+      "This build reports totals only. Pool tracking requires Barony PS3 1.10 or later.");
+    $("poolRows").replaceChildren();
+    return;
+  }
+  const status=!data.online ? "Last sample · offline" :
+    alerts ? alerts+(alerts===1 ? " warning" : " warnings") : "No warnings";
+  if($("poolStatus").textContent!==status) text("poolStatus",status);
+  $("poolStatus").classList.toggle("warn",!!alerts && data.online);
+
+  // Reuse rows so a reading stays selectable as new samples arrive.
+  const body=$("poolRows"), headings=$("poolTable").tHead.rows[0].cells;
+  const ordered=pools.filter(p=>p.space==="XDR").concat(pools.filter(p=>p.space==="RSX"));
+  while(body.rows.length>ordered.length) body.deleteRow(-1);
+  ordered.forEach((p,i)=>{
+    const row=body.rows[i] || body.insertRow();
+    if(row.dataset.pool!==p.id) {
+      row.dataset.pool=p.id;
+      const name=document.createElement("th"), label=document.createElement("div");
+      const tag=document.createElement("span"), detail=document.createElement("small");
+      name.scope="row";
+      name.title="pool_limits.json key · "+p.id;
+      tag.textContent=p.space;
+      detail.textContent=p.detail || "";
+      label.append(tag,p.label);
+      name.append(label,detail);
+      row.replaceChildren(name);
+      for(let col=1;col<headings.length;col++) row.insertCell().dataset.label=headings[col].textContent;
+    }
+    row.classList.toggle("warn",p.alert);
+    row.classList.toggle("video",p.space==="RSX");
+    [p.bytes,p.peak,p.delta,p.warn].forEach((n,j)=>{
+      const cell=row.cells[j+1];
+      const key=n==null ? "" : String(n);
+      if(cell.dataset.bytes===key) return;
+      cell.dataset.bytes=key;
+      cell.textContent=amount(n,j===2);
+      cell.title=n==null ? "" : fmt(n)+" bytes";
+    });
+    const state=p.alert ? "Warning" : p.warn==null ? "—" : p.bytes>=p.warn ? "High" : "OK";
+    if(row.cells[5].textContent!==state) row.cells[5].textContent=state;
+  });
 }
 
 function show(data) {
@@ -127,6 +196,7 @@ function show(data) {
   text("fps",fmt(s.fps,1));text("ms",ms(s.ms));text("max_ms",ms(s.max_ms));
   memory("xdr",s.xdr_total-s.xdr_free,s.xdr_total);
   memory("rsx",s.rsx_used,s.rsx_total);
+  showPools(data);
   text("spu",s.spu_jobs==null || s.spu_jobs===4294967295 ? "SPU jobs unavailable" : "SPU jobs "+fmt(s.spu_jobs));
   for(const key of ["draws","triangles","uploads","waits"])
     text(key,fmt(s[key+"_per_frame"],key==="waits" ? 1 : 0));
@@ -392,19 +462,20 @@ $("relayForm").onsubmit=e=>{
 };
 
 let logTop=0;
+const tabs=Array.from($("views").children);
 function switchView(tab) {
-  const network=tab.id==="networkTab";
-  if(network===$("consolePanel").hidden) return;
+  if(tab.getAttribute("aria-selected")==="true") return;
   const box=$("entries");
-  if(network) logTop=box.scrollTop;
-  for(const button of $("views").children) {
+  if(!$("consolePanel").hidden) logTop=box.scrollTop;
+  for(const button of tabs) {
     const active=button===tab;
     button.setAttribute("aria-selected",String(active));
     button.tabIndex=active ? 0 : -1;
     visible(button.getAttribute("aria-controls"),active);
   }
-  history.replaceState(null,"",network ? "#network" : "/");
-  if(network) updateRelay();
+  history.replaceState(null,"",tab.id==="consoleTab" ? "/" : "#"+tab.id.replace(/Tab$/,""));
+  if(tab.id==="networkTab") updateRelay();
+  else if(tab.id==="memoryTab") showPools(snapshot);
   else {
     box.scrollTop=following ? box.scrollHeight : logTop;
     if(!paused) renderLog();
@@ -412,13 +483,14 @@ function switchView(tab) {
     plot();
   }
 }
-for(const tab of $("views").children) tab.onclick=()=>switchView(tab);
-window.onhashchange=()=>switchView($(location.hash==="#network" ? "networkTab" : "consoleTab"));
+for(const tab of tabs) tab.onclick=()=>switchView(tab);
+window.onhashchange=()=>switchView(tabs.find(tab=>tab.id===location.hash.slice(1)+"Tab") || tabs[0]);
 $("views").onkeydown=e=>{
   if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) return;
   e.preventDefault();
-  const network=e.key==="End" || (e.key!=="Home" && $("networkPanel").hidden);
-  const tab=$(network ? "networkTab" : "consoleTab");
+  const step=e.key==="ArrowRight" ? 1 : -1;
+  const tab=e.key==="Home" ? tabs[0] : e.key==="End" ? tabs.at(-1) :
+    tabs[(tabs.indexOf(e.target)+step+tabs.length)%tabs.length];
   switchView(tab);tab.focus();
 };
 
@@ -441,7 +513,7 @@ async function poll() {
     if(!res.ok) throw Error();
     const data=await res.json();
     if(data.cursor<cursor || data.demo!==config.demo) {
-      cursor=resultId=0;rows=[];frozen=[];config=snapshot=null;renderLog(true);permissions();return;
+      cursor=resultId=0;rows=[];frozen=[];config=snapshot=null;showPools();renderLog(true);permissions();return;
     }
     cursor=data.cursor;
     rows=rows.concat(data.events).slice(-5000);
@@ -450,6 +522,7 @@ async function poll() {
     show(snapshot);
   } catch {
     config=null;snapshot=null;
+    showPools();
     showRelay();
     text("status","Disconnected");$("connection").className="lost";
     text("notice","Local dashboard server unavailable. Reconnecting…");visible("notice",true);
@@ -511,5 +584,5 @@ new ResizeObserver(()=>{
 }).observe($("entries"));
 new ResizeObserver(plot).observe($("chart").parentElement);
 outcome("empty","");
-if(location.hash==="#network") switchView($("networkTab"));
+window.onhashchange();
 permissions();poll();

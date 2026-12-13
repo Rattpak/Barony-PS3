@@ -120,8 +120,10 @@ void Image::loadPixels() {
 	barony::content::resolve(path);
 #endif
 #if defined(BARONY_PS3) && defined(BARONY_PS3_CONTENT_INDEX)
-	if (!std::strncmp(clippedName, "items/images/", 13)) {
-		const auto png = barony::ui::itemIcons.find(path.c_str());
+	{
+		const auto png = !std::strncmp(clippedName, "items/images/", 13)
+			? barony::ui::itemIcons.find(path.c_str())
+			: barony::ui::hudIcons.find(path.c_str());
 		if (png.data) {
 			if (auto* stream = SDL_RWFromConstMem(png.data, int(png.size)))
 				surf = IMG_Load_RW(stream, 1);
@@ -687,6 +689,7 @@ Image* Image::get(const char* name) {
 void Image::dumpCache() {
 #if defined(BARONY_PS3) && defined(BARONY_PS3_CONTENT_INDEX)
 	barony::ui::itemIcons.cancel();
+	barony::ui::hudIcons.cancel();
 #endif
 #ifdef BARONY_SPINNER_TRIAL
 	if (spinners.live) spinnerReport();

@@ -52,6 +52,34 @@ Use the dedicated private link. The developer protocol uses UDP with fixed endpo
 - **Live log** keeps up to 500 matching events in a fixed scrolling window. It follows new entries until you scroll up. Your place stays fixed even as old messages roll off the list. Scroll to the bottom, press End with the log focused, or click the new-entry count to follow again. Pause holds the displayed entries until you resume. Recording continues in both modes.
 - **Save Log** beside the filters downloads `barony-ps3.log` with up to 5,000 recent events as UTF-8 text, including filtered and paused events. Save before closing the PC server to keep the history. Review logs for private details before sharing. Telemetry drops are the console's own cumulative counter.
 
+## Memory pools
+
+Open [Memory](http://127.0.0.1:57170/#memory) with Barony PS3 1.10 or later. Older builds still show system and video totals. The game copies counters into the usual stats packet about twice per second while connected. It skips the breakdown during asynchronous loads. Short spikes can fall between samples.
+
+**Current** is the last sample. **Peak** is the highest observed value in this session since the PC tool connected. **Floor Δ** shows the change since the first gameplay sample of this floor. Hover a size for exact bytes or a pool name for its settings key.
+
+The Entity and Stat rows count live object bodies. Their nested allocations are separate. UI metadata is an estimate. Other XDR includes executable code, stacks, unused heap space and allocations outside these counters. RSX rows cover texture payloads only. The total above the table also includes non-texture allocations. The tool never walks the heap or traces individual allocations.
+
+**High** marks a reading at or above the threshold. Three consecutive readings in play or pause trigger a warning in the table, tab and log. To prevent repeated warnings the reading must fall below 90% of the threshold before it can trigger again. A warning changes no game settings and evicts nothing.
+
+To tune warnings, edit or create `pool_limits.json` beside `dashboard.py` and restart the PC tool. Set thresholds in MiB, including fractional values. Use `null` to turn off a warning. Missing keys keep their defaults. A malformed file falls back to all defaults and logs a warning.
+
+```json
+{
+  "entities": 10,
+  "text": 5.5,
+  "rtext": null
+}
+```
+
+Filter **Save Log** for `Pools` to compare the byte counts at floor entry and when XDR reaches a new low or warning threshold. Filter for `Pool ·` to find individual warnings.
+
+## Memory history
+
+Filter the live log or **Save Log** export for `XDR`. The PC records free XDR, RSX usage, level and frame on the first gameplay sample of each floor. It also logs a new low when three consecutive gameplay samples have at least 8 MiB less free XDR than the lowest recorded reading. Paused samples count. The PC uses the existing telemetry stream without requesting extra work from the console.
+
+The first sample at or below **12 MiB free** produces a warning. At **5 MiB free** or less the warning is critical. Each alert appears once per console session while the tool runs. If one sample crosses both thresholds, only the critical alert appears. Warnings also appear under the errors filter. The thresholds are estimates. LV2 counts pages reserved by the game as used, including reusable space inside its heap and any reserved save workspace. A low reading indicates limited room for new system allocations. It cannot establish a leak or predict whether a save will succeed.
+
 ## Hitches
 
 The bridge logs each gameplay sample whose slowest frame exceeds 100 ms. The chart marks it in amber. After three seconds without telemetry, reconnecting to the same session logs a possible hitch or link interruption in red. A new session resets the chart and count. When both conditions occur together the tool records a single incident with both timings. **Frame** shows the maximum frame time in the sample. **Gap** measures the interval between received samples. The frame number marks the sample end.

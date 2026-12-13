@@ -17085,6 +17085,7 @@ void barony::storage::saveProgress(bool notify)
 		printlog("[storage] failed saving progress: %s", description(result));
 		if (notify) messagePlayer(clientnum, MESSAGE_MISC, "%s", result == Result::noSpace ?
 			"Progress save failed. Free space on the PS3 hard drive." :
+			result == Result::noMemory ? "Progress save failed. Not enough system memory." :
 			"Progress save failed. Check your PS3 saved data.");
 	}
 }

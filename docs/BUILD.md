@@ -59,6 +59,12 @@ python3 -B tools/ps3/validation/test_grave_action.py
 python3 -B tools/ps3/validation/test_storage_wait.py
 python3 -B tools/ps3/validation/test_level_transition.py
 python3 -B tools/ps3/validation/test_magic_projectile.py
+for test in aoe combat_paths combat_sight dialogue enemy_bar_cache pool_packet skill_sheet; do
+    python3 -B "tools/ps3/validation/test_${test}.py"
+done
+python3 -B platform/ps3/audio/tests/test_streaming.py
+g++ -std=c++17 -O2 -pthread tools/ps3/validation/check_live_memory.cpp -o /tmp/barony-check-live-memory
+/tmp/barony-check-live-memory
 python3 -B platform/ps3/metrics/test_death.py
 python3 -B platform/ps3/metrics/test_cadence.py
 ~~~

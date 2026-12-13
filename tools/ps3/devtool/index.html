@@ -18,6 +18,7 @@
       </div>
       <div class="switch" id="views" role="tablist" aria-label="Developer tools">
         <button type="button" role="tab" id="consoleTab" aria-selected="true" aria-controls="consolePanel">Console</button>
+        <button type="button" role="tab" id="memoryTab" aria-selected="false" aria-controls="memoryPanel" tabindex="-1">Memory<span id="poolBadge" class="warn" hidden></span></button>
         <button type="button" role="tab" id="networkTab" aria-selected="false" aria-controls="networkPanel" tabindex="-1">Network<span id="relayBadge" hidden>On</span></button>
       </div>
       <div class="toolbar">
@@ -118,6 +119,29 @@
           </div>
           <div id="hitches" aria-label="Recent hitch events" tabindex="0"></div>
         </div>
+      </section>
+    </div>
+    <div id="memoryPanel" role="tabpanel" aria-labelledby="memoryTab" hidden>
+      <div class="poolTotals">
+        <section class="panel">
+          <div class="head"><h2>XDR · System</h2><b id="poolXdrFree">—</b></div>
+          <label for="poolXdr">Used<span id="poolXdr_txt">—</span></label>
+          <progress id="poolXdr" max="1" value="0"></progress>
+        </section>
+        <section class="panel">
+          <div class="head"><h2>RSX · Video</h2><b id="poolRsxFree">—</b></div>
+          <label for="poolRsx">Used<span id="poolRsx_txt">—</span></label>
+          <progress id="poolRsx" max="1" value="0"></progress>
+        </section>
+      </div>
+      <section class="panel">
+        <div class="head"><h2>Memory pools</h2><span id="poolStatus" role="status"></span></div>
+        <p id="poolEmpty">Waiting for telemetry.</p>
+        <table id="poolTable" aria-label="Memory pools" hidden>
+          <thead><tr><th scope="col">Pool</th><th scope="col">Current</th><th scope="col">Peak</th><th scope="col">Floor Δ</th><th scope="col">Warn at</th><th scope="col">Status</th></tr></thead>
+          <tbody id="poolRows"></tbody>
+        </table>
+        <p id="poolNote" hidden>Peak is the highest sample this session. Floor Δ starts at the first sample on this floor. Totals include untracked memory. Warnings are advisory.</p>
       </section>
     </div>
     <div id="networkPanel" role="tabpanel" aria-labelledby="networkTab" hidden>

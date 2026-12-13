@@ -1,5 +1,8 @@
 #pragma once
 namespace barony::audio {
+#ifdef BARONY_PS3_POOL_STATS
+unsigned effectBankBytes() noexcept;
+#endif
 enum Bus : unsigned { Music, Gameplay, Ambient, Environment, Notification, Buses };
 bool start(const char* root);
 void stop();

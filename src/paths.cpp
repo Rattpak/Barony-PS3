@@ -16,6 +16,9 @@
 #include "monster.hpp"
 #include "collision.hpp"
 #include "paths.hpp"
+#ifdef BARONY_PS3
+#include "../platform/ps3/path_search.hpp"
+#endif
 #include "items.hpp"
 #include "net.hpp"
 #include "magic/magic.hpp"
@@ -694,6 +697,14 @@ list_t* generatePath(int x1, int y1, int x2, int y2, Entity* my, Entity* target,
 	}
 
     // here begins actual A* code:
+#ifdef BARONY_PS3
+    barony::path::Search queue;
+    queue.push({x1, y1, 0, heuristic(x1, y1, x2, y2), -1, -1});
+    auto closedNode = [&](int x, int y) -> const pathnode_t* {
+        const auto* tile = queue.find(x, y);
+        return tile && tile->closed ? &tile->node : nullptr;
+    };
+#else
     struct queue_type {
         int x, y;
         std::unordered_map<pairtype, pathnode_t, pair_hash>& openSet;
@@ -719,6 +730,11 @@ list_t* generatePath(int x1, int y1, int x2, int y2, Entity* my, Entity* target,
     const auto firstNode = pathnode_t{x1, y1, 0, heuristic(x1, y1, x2, y2), -1, -1};
     openSet.insert({pairtype{firstNode.x, firstNode.y}, firstNode});
 	queue.push({x1, y1, openSet});
+    auto closedNode = [&](int x, int y) -> const pathnode_t* {
+        auto it = closedSet.find({x, y});
+        return it != closedSet.end() ? &it->second : nullptr;
+    };
+#endif
 	int tries = 0;
 	int maxtries = *cvar_pathlimit;
 	static ConsoleVariable<int> cvar_pathlimit_idlewalk("/pathlimit_idlewalk", 40);
@@ -769,28 +785,32 @@ list_t* generatePath(int x1, int y1, int x2, int y2, Entity* my, Entity* target,
 	{
 		maxtries = *cvar_pathlimit_bosses;
 	}
-	while (!openSet.empty()) {
+	while (!queue.empty()) {
         if ((tries >= maxtries && !playerCheckPathToExit && !loading) ||
 			(tries >= 10000 && (playerCheckPathToExit || loading))) {
             // early abort, this path is taking too long!
             break;
         }
         
+#ifdef BARONY_PS3
+        const auto pathnode = queue.take();
+#else
         const auto key = queue.top(); queue.pop();
 		const auto find = openSet.find({key.x, key.y});
         assert(find != openSet.end());
         const auto pathnode = find->second;
         openSet.erase({key.x, key.y});
         closedSet.insert({{key.x, key.y}, pathnode});
+#endif
         
 		if (pathnode.x == x2 && pathnode.y == y2) {
 			// found target, retrace path
 			auto path = (list_t*) malloc(sizeof(list_t));
 			path->first = nullptr;
 			path->last = nullptr;
-            auto find = closedSet.find(pairtype{pathnode.x, pathnode.y});
-			while (find != closedSet.end()) {
-                if (find->second.px == -1 || find->second.py == -1) {
+            auto parent = closedNode(pathnode.x, pathnode.y);
+			while (parent) {
+                if (parent->px == -1 || parent->py == -1) {
                     // don't bother including the very first node on the path.
                     // the reason is, the starting tile isn't necessary to
                     // begin the path; and if an entity happens to be on
@@ -799,12 +819,12 @@ list_t* generatePath(int x1, int y1, int x2, int y2, Entity* my, Entity* target,
                     break;
                 }
                 auto pathnode = (pathnode_t*)malloc(sizeof(pathnode_t));
-                *pathnode = find->second;
+                *pathnode = *parent;
                 auto node = list_AddNodeFirst(path);
                 node->size = sizeof(pathnode_t);
                 node->deconstructor = defaultDeconstructor;
                 node->element = pathnode;
-                find = closedSet.find(pairtype{pathnode->px, pathnode->py});
+                parent = closedNode(pathnode->px, pathnode->py);
 			}
 			free(pathMap);
 
@@ -867,12 +887,19 @@ list_t* generatePath(int x1, int y1, int x2, int y2, Entity* my, Entity* target,
 					}
 				}
 				if (!z) {
+#ifdef BARONY_PS3
+                    auto* tile = queue.find(newx, newy);
+                    bool alreadyadded = tile != nullptr;
+                    if (tile && !tile->closed) {
+                        auto& childnode = tile->node;
+#else
                     const auto key = pairtype{newx, newy};
 					bool alreadyadded = closedSet.find(key) != closedSet.end();
                     auto find = openSet.find(key);
 					if (find != openSet.end()) {
                         alreadyadded = true;
 						auto& childnode = find->second;
+#endif
                         if (x && y) {
                             if (childnode.g > pathnode.g + DIAGONALCOST) {
                                 childnode.px = pathnode.x;
@@ -901,8 +928,12 @@ list_t* generatePath(int x1, int y1, int x2, int y2, Entity* my, Entity* target,
                         const auto newNode = pathnode_t{newx, newy,
                             (x && y) ? (pathnode.g + DIAGONALCOST) : (pathnode.g + STRAIGHTCOST),
                             heuristic(newx, newy, x2, y2), pathnode.x, pathnode.y};
+#ifdef BARONY_PS3
+                        queue.push(newNode);
+#else
                         openSet.insert({pairtype{newx, newy}, newNode});
                         queue.push({newx, newy, openSet});
+#endif
 					}
 				}
 			}

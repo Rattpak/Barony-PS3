@@ -3,6 +3,7 @@ from collections import deque
 from datetime import datetime
 import json
 import math
+from pathlib import Path
 import re
 import secrets
 import socket
@@ -16,6 +17,27 @@ SESSION = re.compile(r"[a-f0-9]{16}")
 STATES = ("starting", "loading", "menu", "playing", "paused")
 FRAME_HITCH_MS = 100.0
 STATS_GAP_SECONDS = 3.0
+MIB = 1024 * 1024
+# Label, address space, advisory warning in MiB, measured payload.
+# Untracked XDR includes free space inside the game's allocator.
+POOLS = {
+    "images": ("UI images", "XDR", 15, "Interface image pixels, 12 MiB target and 20 MiB cap"),
+    "text": ("UI text", "XDR", 6, "Rendered text pixels, 4 MiB target and 8 MiB cap"),
+    "names": ("UI metadata", "XDR", 4, "Estimated image and text cache objects, keys and map overhead"),
+    "voxels": ("Voxel models", "XDR", 22, "Packed model data and slots within a 24 MiB budget"),
+    "entities": ("Entities", "XDR", 12, "Entity objects, excluding linked allocations"),
+    "stats": ("Character stats", "XDR", 6, "Stat objects, excluding linked allocations"),
+    "map": ("Map tiles", "XDR", 2, "Current map tile array"),
+    "spells": ("Spell indicators", "XDR", 2, "Live area indicator pixels"),
+    "audio": ("Sound effects", "XDR", None, "PCM buffer reserved for sound effects"),
+    "saves": ("Save service", "XDR", None, "Workspace reserved for PS3 profile reads and writes"),
+    "other": ("Other XDR", "XDR", None, "Estimated remainder including heap slack, executable, stacks and untracked data"),
+    "rimages": ("UI image textures", "RSX", 15, "Interface textures, 12 MiB target and 20 MiB cap"),
+    "rtext": ("UI text textures", "RSX", 6, "Text textures, 4 MiB target and 8 MiB cap"),
+    "rother": ("Other textures", "RSX", 96, "Remaining texture bytes including render targets and pending frees"),
+}
+XDR_COUNTERS = {k for k, spec in POOLS.items() if spec[1] == "XDR" and k != "other"}
+DEFAULT_LIMITS = {k: mib * MIB if mib else None for k, (_, _, mib, _) in POOLS.items()}
 COMMANDS = {
     "/status": "Game status",
     "/xmb": "Quit Barony and return to XMB",
@@ -106,6 +128,20 @@ def parse(data):
         result["region"] = obj["region"]
     if obj.get("build") in ("development", "standalone"):
         result["build"] = obj["build"]
+    raw = obj.get("pools")
+    if isinstance(raw, dict):
+        pools = {k: raw[k] for k in POOLS if k not in ("other", "rother") and uint(raw.get(k), 256 * MIB)}
+        if XDR_COUNTERS <= pools.keys() and 0 < result["xdr_total"] <= 256 * MIB:
+            used = result["xdr_total"] - result["xdr_free"]
+            tracked = sum(pools[k] for k in XDR_COUNTERS)
+            if tracked <= used:
+                pools["other"] = used - tracked
+        total = result.get("textures")
+        if ("rimages" in pools and "rtext" in pools and uint(total, 256 * MIB)
+                and pools["rimages"] + pools["rtext"] <= total <= result.get("rsx_total", 256 * MIB)):
+            pools["rother"] = total - pools["rimages"] - pools["rtext"]
+        if pools:
+            result["pools"] = pools
     return result
 
 
@@ -128,6 +164,123 @@ class Bridge:
         self.retired = deque(maxlen=16)
         self.seqs = deque(maxlen=512)
         self.session = None
+        self.limits = DEFAULT_LIMITS.copy()
+        self.reset_memory()
+
+    def load_limits(self, path=Path(__file__).with_name("pool_limits.json")):
+        # Read once before the first sample. No file I/O in the receive loop.
+        self.limits = DEFAULT_LIMITS.copy()
+        try:
+            values = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(values, dict):
+                raise ValueError("expected an object")
+            changes = {}
+            for key, mib in values.items():
+                if key not in POOLS:
+                    raise ValueError(f"unknown pool {key!r}")
+                if mib is not None and (type(mib) not in (float, int) or not 1/MIB <= mib <= 256):
+                    raise ValueError(f"{key} needs a MiB value from 1 byte to 256 MiB or null")
+                changes[key] = round(mib * MIB) if mib is not None else None
+            self.limits.update(changes)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError) as exc:
+            self.log("warn", f"Ignored pool_limits.json · {str(exc)[:160]} · using default warnings")
+
+    def reset_memory(self):
+        self.memory_floor = None
+        self.xdr_low = None
+        self.low_samples = 0
+        self.warning_level = 0
+        self.pools = []
+        self.pool_peak = {}
+        self.pool_floor = None
+        self.pool_entry = {}
+        self.pool_hits = {}
+        self.pool_alerts = set()
+
+    def record_pools(self, msg, now, floor, location):
+        # Build new rows for each snapshot so HTTP can serialize the previous
+        # sample outside the lock. Missing counters never look like zeroes.
+        values = msg.pop("pools", {})
+        self.pools = []
+        if floor != self.pool_floor:
+            self.pool_floor = floor
+            self.pool_entry.clear()
+            self.pool_hits.clear()
+        if now - self.received >= STATS_GAP_SECONDS:
+            self.pool_hits.clear()
+        if floor and values and not self.pool_entry:
+            self.log_pools(location, msg["frame"], values)
+        for key, (label, space, _, detail) in POOLS.items():
+            if key not in values:
+                self.pool_hits.pop(key, None)
+                continue
+            size = values[key]
+            peak = self.pool_peak[key] = max(self.pool_peak.get(key, 0), size)
+            delta = size - self.pool_entry.setdefault(key, size) if floor else None
+            limit = self.limits[key]
+            if floor and limit and size >= limit:
+                hits = self.pool_hits[key] = min(3, self.pool_hits.get(key, 0) + 1)
+                if hits == 3 and key not in self.pool_alerts:
+                    self.pool_alerts.add(key)
+                    self.log("warn", f"Pool · {space} {label} ({key}) · {location} · frame {msg['frame']} · "
+                             f"{size / MIB:.2f} MiB ({size} bytes) ≥ {limit / MIB:g} MiB")
+            else:
+                self.pool_hits.pop(key, None)
+                if limit and size * 10 < limit * 9:
+                    self.pool_alerts.discard(key)
+            self.pools.append(dict(id=key, label=label, space=space, bytes=size, peak=peak,
+                                   delta=delta, warn=limit, alert=key in self.pool_alerts, detail=detail))
+
+    def log_pools(self, location, frame, values):
+        sizes = " ".join(f"{k}={size}" for k, size in values.items())
+        self.log("system", f"Pools · {location} · frame {frame} · bytes · {sizes}")
+
+    def record_memory(self, msg, now):
+        playing = msg["state"] in ("playing", "paused") and msg["level"] >= 0
+        floor = (msg["level"], msg.get("secret", False), msg["seed"]) if playing else None
+        location = msg["state"]
+        if playing:
+            location = f"{msg['map']} · level {msg['level']}" + (" secret" if floor[1] else "")
+        first_pools = playing and (self.pool_floor != floor or not self.pool_entry)
+        self.record_pools(msg, now, floor, location)
+        # LV2 reports free user pages. Ignore unsupported/placeholder counters.
+        if msg["xdr_total"] < 12 * MIB:
+            self.low_samples = 0
+            return
+        free = msg["xdr_free"]
+        severity = 2 if free <= 5 * MIB else 1 if free <= 12 * MIB else 0
+        alert = severity > self.warning_level
+        changed = playing and floor != self.memory_floor
+        if not playing or changed or now - self.received >= STATS_GAP_SECONDS:
+            self.low_samples = 0
+        if msg["state"] == "menu":
+            self.memory_floor = None
+        if playing:
+            self.memory_floor = floor
+            if self.xdr_low is not None and free <= self.xdr_low - 8 * MIB:
+                self.low_samples += 1
+            else:
+                self.low_samples = 0
+        if not (changed or alert or self.low_samples >= 3):
+            return
+
+        # Coalesce coincident floor and warning events. Rebounds cannot
+        # re-arm an alert or make a previous low look like a new one.
+        self.low_samples = 0
+        self.warning_level = max(self.warning_level, severity)
+        if playing:
+            self.xdr_low = free if self.xdr_low is None else min(self.xdr_low, free)
+        reason = "Floor" if changed else "New low"
+        if alert:
+            reason = "Critical XDR (≤5 MiB)" if severity == 2 else "Low XDR (≤12 MiB)"
+        rsx = f"{msg['rsx_used'] / MIB:.2f} MiB" if "rsx_used" in msg else "unavailable"
+        self.log("warn" if alert else "system",
+                 f"{reason} · {location} · frame {msg['frame']} · "
+                 f"XDR free {free / MIB:.2f} MiB ({free} bytes) · RSX used {rsx}")
+        if self.pools and not first_pools:
+            self.log_pools(location, msg["frame"], {row["id"]: row["bytes"] for row in self.pools})
 
     def log(self, kind, text, ident=None):
         # Export each event as a single row, including multi-line game messages.
@@ -202,6 +355,7 @@ class Bridge:
                 self.samples.clear()
                 self.hitches.clear()
                 self.hitch_count = 0
+                self.reset_memory()
                 self.log("system", f"Session {session} started")
             if seq in self.seqs:
                 return
@@ -209,6 +363,7 @@ class Bridge:
             if kind == "stats":
                 if seq <= self.stats.get("seq", 0):
                     return
+                self.record_memory(msg, now)
                 self.detect_hitch(msg, now)
                 frames = msg["frame"] - self.stats.get("frame", 0)
                 if frames > 0:
@@ -264,6 +419,7 @@ class Bridge:
             return dict(demo=self.demo, online=self.online(now), error=self.error, stats=self.stats,
                         age=round(now - self.received, 2) if self.stats else None,
                         events=events, cursor=self.counter, pending=list(self.pending), results=list(self.results),
+                        pools=self.pools,
                         hitch_count=self.hitch_count,
                         hitches=[dict(record, age=round(max(0.0, now - t), 3)) for t, record in self.hitches],
                         samples=[[round(now - t, 2), fps] for t, fps in self.samples if now - t <= 60])
@@ -280,6 +436,8 @@ class Bridge:
 
 def live(bridge, stop):
     """The dedicated adapter is mandatory. Never bind a wildcard or discover peers."""
+    with bridge.lock:
+        bridge.load_limits()
     while not stop.is_set():
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:

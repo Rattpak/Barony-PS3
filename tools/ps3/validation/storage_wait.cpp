@@ -29,7 +29,7 @@ struct Trial {
     u64 quitAt = 0;
     std::promise<void> release, stopped;
     std::thread worker;
-    unsigned callbacks = 0, services = 0, exits = 0, joins = 0, containers = 0;
+    unsigned callbacks = 0, services = 0, exits = 0, joins = 0;
     unsigned copies = 0, cells = 0, highlighted = 0, failures = 0, attempts = 0;
     int displayHeight = 0;
     bool offscreen = false, presentError = false, idError = false, containerError = false;
@@ -66,16 +66,23 @@ int sysThreadJoin(sys_ppu_thread_t id, u64* code) {
     *code = 0;
     return 0;
 }
+constexpr unsigned workspace = 5 * 1024 * 1024;
+unsigned freeXdr = workspace, attempts = 0, releases = 0;
+bool held = false;
 int sysMemContainerCreate(unsigned* container, unsigned bytes) {
-    assert(bytes == 5 * 1024 * 1024 && std::this_thread::get_id() != foregroundId);
-    if (trial->containerError) return -1;
+    assert(bytes == workspace && !held);
+    ++attempts;
+    if (freeXdr < bytes) return -1;
+    held = true;
+    freeXdr -= bytes;
     *container = 17;
-    ++trial->containers;
     return 0;
 }
 int sysMemContainerDestroy(unsigned container) {
-    assert(container == 17 && trial->containers == 1);
-    --trial->containers;
+    assert(container == 17 && held);
+    ++releases;
+    held = false;
+    freeXdr += workspace;
     return 0;
 }
 u64 sysGetSystemTime() { return trial->elapsed; }
@@ -95,13 +102,15 @@ void sysUtilCheckCallback() {
 
 namespace barony::storage {
 #define BNY_SAVE_TRACE(...) ((void)0)
+bool busy = false;
+Result drainTitleWrites() noexcept { return busy ? Result::busy : Result::ok; }
 #include "pump.inc"
 struct Request {
     const bool* payload = trial->writing ? &trial->writing : nullptr;
     Result result = Result::io;
     std::atomic<bool> stopped{false};
     void invoke(unsigned container) {
-        assert(container == 17 && std::this_thread::get_id() != foregroundId);
+        assert(held && container == 17 && std::this_thread::get_id() != foregroundId);
         ++trial->services;
         result = Result::ok;
     }
@@ -165,7 +174,7 @@ void execute(Trial& test) {
     const auto result = Request{}.run();
     trial = nullptr;
     assert(result == (test.containerError ? Result::noMemory : Result::ok));
-    assert(test.joins == 1 && test.exits == 1 && !test.containers);
+    assert(test.joins == 1 && test.exits == 1);
     assert(test.services == unsigned(!test.containerError));
     assert(test.elapsed == test.duration);
 }
@@ -173,6 +182,10 @@ void throwingPump(bool) { ++trial->attempts; throw 1; }
 
 int main() {
     setWaitPump(profileWait);
+    // Mimic late gameplay on the Swamp floor. Free LV2 pages are below
+    // the service requirement, even across a complete save and readback.
+    assert(held && !freeXdr && attempts == 1 && !releases);
+    freeXdr = 280 * 1024;
     Trial async(750);
     std::thread background(execute, std::ref(async));
     background.join();
@@ -208,11 +221,10 @@ int main() {
     execute(graveWrite);
     deathCamera = false;
     assert(!graveRead.copies && !graveWrite.copies && graveRead.callbacks == 700 && graveWrite.callbacks == 500);
-    Trial offscreen(600), badId(600), allocation(100), exit(600), broken(600), throwing(600);
-    offscreen.offscreen = badId.idError = allocation.containerError = broken.presentError = true;
+    Trial offscreen(600), badId(600), exit(600), broken(600), throwing(600);
+    offscreen.offscreen = badId.idError = broken.presentError = true;
     execute(offscreen);
     execute(badId);
-    execute(allocation);
     exit.quitAt = 350000;
     execute(exit);
     assert(quit && exit.presented == std::vector<u64>({250000}) && exit.callbacks == 600);
@@ -224,9 +236,36 @@ int main() {
     setWaitPump(throwingPump);
     execute(throwing);
     assert(throwing.attempts == 1 && throwing.callbacks == 600);
+    assert(held && attempts == 1 && !releases && freeXdr == 280 * 1024);
+    busy = true;
     setWaitPump(nullptr);
+    assert(held && !releases);
+    busy = false;
+    setWaitPump(nullptr);
+    assert(!held && releases == 1 && freeXdr == workspace + 280 * 1024);
+    setWaitPump(nullptr);
+    assert(releases == 1);
+
+    // A boot failure cannot feed an invalid handle to sysSave. A later
+    // successful retry keeps the reservation until the pump is detached.
+    freeXdr = 0;
+    setWaitPump(profileWait);
+    assert(!held && attempts == 2);
+    Trial allocation(100, true);
+    allocation.containerError = true;
+    execute(allocation);
+    assert(!held && attempts == 3);
+    freeXdr = workspace;
+    Trial retry(100), writeAgain(100, true);
+    execute(retry);
+    execute(writeAgain);
+    assert(held && attempts == 4 && !freeXdr);
+    setWaitPump(nullptr);
+    assert(!held && releases == 2 && freeXdr == workspace);
     Trial detached(500);
     execute(detached);
     assert(detached.presented.empty() && detached.callbacks == 500);
+    assert(!held && attempts == 5 && releases == 3 && freeXdr == workspace);
+    std::puts("PASS one boot reservation, read/write at 280 KiB free, drain, retry and detached cleanup");
     std::puts("PASS native wait loop, async first request, foreground 250/125 ms, GPU and worker cleanup");
 }

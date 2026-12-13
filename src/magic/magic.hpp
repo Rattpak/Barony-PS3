@@ -1210,6 +1210,10 @@ bool spellIsNaturallyLearnedByRaceOrClass(Entity* caster, Stat& stat, int spellI
 
 struct AOEIndicators_t
 {
+#ifdef BARONY_PS3_POOL_STATS
+	// Main thread, sampled only outside asynchronous loads.
+	inline static unsigned residentPixels = 0;
+#endif
 	static Uint32 uids;
 	enum SurfaceCacheTypes : int
 	{
@@ -1267,6 +1271,11 @@ struct AOEIndicators_t
 			real_t radMin = 0.0;
 			real_t radMax = 0.0;
 			int size = 0;
+#ifdef BARONY_PS3
+			int gradient = 0;
+			bool circle = false;
+			real_t arc = 0.0;
+#endif
 		};
 		PrevData_t prevData;
 
@@ -1289,8 +1298,13 @@ struct AOEIndicators_t
 			}
 			if ( surfaceOld )
 			{
+#ifndef BARONY_PS3
 				if ( cacheType == CACHE_NONE )
+#endif
 				{
+#ifdef BARONY_PS3_POOL_STATS
+					residentPixels -= surfaceOld->pitch * surfaceOld->h;
+#endif
 					SDL_FreeSurface(surfaceOld);
 				}
 				surfaceOld = nullptr;

@@ -25,6 +25,10 @@
 #include "../prng.hpp"
 #include "magic.hpp"
 #include "../mod_tools.hpp"
+#ifdef BARONY_PS3
+#include <cstring>
+#include <new>
+#endif
 
 static ConsoleVariable<float> cvar_magic_fx_light_bonus("/magic_fx_light_bonus", 0.25f);
 static ConsoleVariable<bool> cvar_magic_fx_use_vismap("/magic_fx_use_vismap", true);
@@ -16282,14 +16286,19 @@ void AOEIndicators_t::Indicator_t::updateIndicator()
 	//auto t5 = std::chrono::high_resolution_clock::now();
 	bool circle = !castingTarget;
 
+#ifndef BARONY_PS3
 	static ConsoleVariable<bool> cvar_aoe_indicator_cache("/aoe_indicator_cache", true);
 	if ( !*cvar_aoe_indicator_cache )
 	{
 		cacheType = CACHE_NONE;
 	}
+#endif
 
 	bool needsUpdate = true;
 	if ( prevData.r == red &&
+#ifdef BARONY_PS3
+		texture && prevData.circle == circle && prevData.arc == arc && prevData.gradient == gradientSize &&
+#endif
 		prevData.g == green &&
 		prevData.b == blue &&
 		prevData.a == alpha &&
@@ -16303,6 +16312,24 @@ void AOEIndicators_t::Indicator_t::updateIndicator()
 	SDL_Surface* surfaceNew = nullptr;
 	if ( needsUpdate )
 	{
+#ifdef BARONY_PS3
+		// Each radius and alpha used to retain a full RGBA image until the
+		// next floor. The draw path only needs the current indicator's surface.
+		const bool reuse = surfaceOld && surfaceOld->w == size && surfaceOld->h == size;
+		surfaceNew = reuse ? surfaceOld : SDL_CreateRGBSurface(0, size, size, 32,
+			0xff000000, 0x00ff0000, 0x0000ff00, 0x000000ff);
+		if ( surfaceNew && SDL_LockSurface(surfaceNew) != 0 )
+		{
+			if ( !reuse ) SDL_FreeSurface(surfaceNew);
+			surfaceNew = nullptr;
+		}
+		if ( surfaceNew )
+		{
+			if ( reuse )
+			{
+				std::memset(surfaceNew->pixels, 0, size_t(surfaceNew->pitch) * surfaceNew->h);
+			}
+#else
 		auto tup = std::make_tuple(
 			red, green, blue, alpha, radius, std::max(0, radius - gradientSize) + 0.0, size);
 
@@ -16322,6 +16349,7 @@ void AOEIndicators_t::Indicator_t::updateIndicator()
 			surfaceNew = SDL_CreateRGBSurface(0, size, size, 32,
 				0xff000000, 0x00ff0000, 0x0000ff00, 0x000000ff);
 			SDL_LockSurface(surfaceNew);
+#endif
 
 			for ( real_t rad = std::max(0, radius - gradientSize) + 0.0; rad <= radius; rad += 0.5 )
 			{
@@ -16477,10 +16505,14 @@ void AOEIndicators_t::Indicator_t::updateIndicator()
 				}
 			}
 
+#ifdef BARONY_PS3
+			SDL_UnlockSurface(surfaceNew);
+#else
 			if ( cacheType > CACHE_NONE )
 			{
 				surfaceCache[cacheType][tup] = surfaceNew;
 			}
+#endif
 		}
 	}
 
@@ -16499,6 +16531,38 @@ void AOEIndicators_t::Indicator_t::updateIndicator()
 	//std::chrono::steady_clock::time_point new5 = t2;
 	//std::chrono::steady_clock::time_point new6 = t2;
 
+#ifdef BARONY_PS3
+	if ( surfaceNew )
+	{
+		if ( surfaceNew != surfaceOld )
+		{
+#ifdef BARONY_PS3_POOL_STATS
+			if ( surfaceOld ) residentPixels -= surfaceOld->pitch * surfaceOld->h;
+			residentPixels += surfaceNew->pitch * surfaceNew->h;
+#endif
+			if ( surfaceOld ) SDL_FreeSurface(surfaceOld);
+		}
+		surfaceOld = surfaceNew;
+		if ( !texture ) texture = new (std::nothrow) TempTexture();
+		if ( texture && texture->texid )
+		{
+			// TempTexture::load publishes the dimensions only on a successful
+			// upload. Forget the old width so a failed same-size upload retries.
+			texture->w = 0;
+			texture->load(surfaceNew, false, true);
+		}
+		if ( texture && texture->w == size && texture->h == size )
+		{
+			prevData = { red, green, blue, alpha, real_t(std::max(0, radius - gradientSize)),
+				real_t(radius), size, gradientSize, circle, arc };
+		}
+		else
+		{
+			delete texture;
+			texture = nullptr;
+		}
+	}
+#else
 	auto m1 = surfaceNew;
 	auto m2 = surfaceOld;
 	if ( surfaceNew )
@@ -16553,6 +16617,7 @@ void AOEIndicators_t::Indicator_t::updateIndicator()
 			//t4 = std::chrono::high_resolution_clock::now();
 		}
 	}
+#endif
 	//auto t7 = std::chrono::high_resolution_clock::now();
 
 	if ( ticks % ticksPerUpdate == 0 )

@@ -30,6 +30,8 @@
 #include "../ui/MainMenu.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/ui/prompt.hpp"
+#include "platform/ps3/ui/enemy_bar.hpp"
+#include "platform/ps3/ui/skill_text.hpp"
 #ifdef BARONY_PS3_CONTENT_INDEX
 #include "platform/ps3/content/index.h"
 #include "platform/ps3/ui/item_prefetch.hpp"
@@ -10343,6 +10345,23 @@ void Player::Inventory_t::updateInventoryMiscTooltip()
 	}
 }
 
+// Each side of the skill sheet uses a single image whose name encodes
+// the eight legendary skills on that side, in reverse order.
+static void skillWingVariants(int player, std::string& left, std::string& right)
+{
+	left = right = "00000000";
+	int index = 0;
+	for ( const auto& skill : Player::SkillSheet_t::skillSheetData.skillEntries )
+	{
+		if ( index >= 16 ) break;
+		if ( stats[player]->getModifiedProficiency(skill.skillId) >= SKILL_LEVEL_LEGENDARY )
+		{
+			(index < 8 ? right : left)[7 - (index % 8)] = '1';
+		}
+		++index;
+	}
+}
+
 void createWorldTooltipPrompts(const int player)
 {
 #ifdef BARONY_PS3
@@ -10350,7 +10369,15 @@ void createWorldTooltipPrompts(const int player)
 	barony::ui::warmInteractionPrompt(bindings.getGlyphPathForBinding("Use", true),
 		bindings.getGlyphPathForBinding("Use", false));
 	barony::ui::warmFeedback();
-	barony::ui::warmCombatFeedback(Player::SkillSheet_t::skillSheetData.skillEntries, bindings);
+	auto& sheet = Player::SkillSheet_t::skillSheetData;
+	barony::ui::warmCombatFeedback(sheet.skillEntries, bindings);
+	if ( !intro && stats[player] )
+	{
+		std::string left, right;
+		skillWingVariants(player, left, right);
+		barony::ui::warmSkillArt(sheet, bindings, left, right);
+		barony::ui::warmSkillText(sheet, player, stats[player]);
+	}
 #endif
 	auto& hud_t = players[player]->hud;
 	auto& worldTooltipFrame = hud_t.worldTooltipFrame;
@@ -10486,6 +10513,29 @@ static void prefetchFloorIcons(int player)
 
 	// Resolve the mount and exact filename here. The worker never touches
 	// game objects, PhysicsFS, SDL, the image cache, or the renderer.
+	auto queueIcon = [](auto& target, const char* key) {
+		if (!key || !*key || target.full()) return;
+		const char* root = PHYSFS_getRealDir(key);
+		if (!root) return;
+		char path[256];
+		const int n = std::snprintf(path, sizeof(path), "%s/%s", root, key);
+		std::uint32_t size;
+		if (n > 0 && n < int(sizeof(path)) && barony_lookup(path, path, sizeof(path), &size) == BARONY_FILE)
+			target.add(path, size);
+	};
+	auto& hud = barony::ui::hudIcons;
+	if (hud.begin({0, 0, false})) {
+		for (const char* key : barony::ui::skillPanels) queueIcon(hud, key + std::strspn(key, "*#"));
+		for (const char* key : barony::ui::hudPanels) queueIcon(hud, key);
+		const auto humans = MonsterData_t::monsterDataEntries.find(HUMAN);
+		if (humans != MonsterData_t::monsterDataEntries.end()) {
+			for (const auto& entry : humans->second.iconSpritesAndPaths) {
+				const auto* path = entry.second.iconPath.c_str();
+				queueIcon(hud, path + std::strspn(path, "*#"));
+			}
+		}
+		hud.start();
+	}
 	for (auto* node = map.entities->first; node && !batch.full(); node = node->next) {
 		const auto* entity = static_cast<const Entity*>(node->element);
 		if (!entity || entity->behavior != &actItem || entity->itemContainer || entity->flags[INVISIBLE]) continue;
@@ -10500,13 +10550,7 @@ static void prefetchFloorIcons(int player)
 		const auto icon = getItemSpritePath(player, item);
 		const char* key = icon.c_str() + std::strspn(icon.c_str(), "*#");
 		if (std::strncmp(key, "items/images/", 13)) continue;
-		const char* root = PHYSFS_getRealDir(key);
-		if (!root) continue;
-		char path[256];
-		const int n = std::snprintf(path, sizeof(path), "%s/%s", root, key);
-		std::uint32_t size;
-		if (n > 0 && n < int(sizeof(path)) && barony_lookup(path, path, sizeof(path), &size) == BARONY_FILE)
-			batch.add(path, size);
+		queueIcon(batch, key);
 	}
 	batch.start();
 }
@@ -31781,6 +31825,17 @@ void Player::HUD_t::updateXPBar()
 bool EnemyHPDamageBarHandler::bEnemyBarSimpleBlit = false;
 static ConsoleVariable<bool> cvar_enemybar_simple_blit("/enemybar_simple_blit", true);
 
+static bool enemyBarBlinkPhase(Uint32 lowDuration)
+{
+#ifdef BARONY_PS3
+	// Only icons near expiry blink. Ordinary bars otherwise change cache
+	// keys and upload identical textures twice every 25 ticks.
+	if (!lowDuration) return false;
+#endif
+	return (ticks % 25) >= 12;
+}
+
+#ifndef BARONY_PS3
 // to nest deep maps and suppress visual studio warnings
 struct enemybarMapLowDurationTick_k {
 	std::map<bool, SDL_Surface*> m;
@@ -31955,7 +32010,8 @@ SDL_Surface* enemyBarMapExists(std::string name, int baseWidth, int baseHeight,
 		auto& m1 = enemyBarMap.m[name];
 		Uint32 totalSizeKey = baseWidth & 0xFFFF;
 		totalSizeKey |= (baseHeight << 16) & 0xFF0000;
-		totalSizeKey |= (((ticks % 25) >= 12) << 24) & 0xFF000000;
+		totalSizeKey |= Uint32(enemyBarBlinkPhase(fx_lowDuration1 | fx_lowDuration2 |
+			fx_lowDuration3 | fx_lowDuration4 | fx_lowDuration5)) << 24;
 		if ( m1.m.find(totalSizeKey) != m1.m.end() )
 		{
 			auto& m2 = m1.m[totalSizeKey];
@@ -32016,7 +32072,8 @@ static void  enemyBarMapInsert(std::string name, int baseWidth, int baseHeight, 
 {
 	Uint32 totalSizeKey = baseWidth & 0xFFFF;
 	totalSizeKey |= (baseHeight << 16) & 0xFF0000;
-	totalSizeKey |= (((ticks % 25) >= 12) << 24) & 0xFF000000;
+	totalSizeKey |= Uint32(enemyBarBlinkPhase(statusfx_lowDuration1 | statusfx_lowDuration2 |
+		statusfx_lowDuration3 | statusfx_lowDuration4 | statusfx_lowDuration5)) << 24;
 	Uint32 progressDamageKey = progressWidth & 0xFFFF;
 	progressDamageKey |= ((damageWidth & 0xFFFF) << 16);
 	enemyBarMap.m[name].m[totalSizeKey].m[progressDamageKey]
@@ -32024,6 +32081,7 @@ static void  enemyBarMapInsert(std::string name, int baseWidth, int baseHeight, 
 			.m[statusfx_lowDuration1].m[statusfx_lowDuration2].m[statusfx_lowDuration3].m[statusfx_lowDuration4].m[statusfx_lowDuration5] = surf;
 }
 
+#endif
 SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBar(const int player, SDL_Surface* statusEffectSprite)
 {
 	Frame* frame = players[player]->hud.enemyBarFrame;
@@ -32062,6 +32120,7 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBar(const int pla
 		totalHeight += statusEffectOffsetY;
 	}
 
+#ifndef BARONY_PS3
 	SDL_Surface* hashSurf = nullptr;
 	if ( EnemyHPDamageBarHandler::bEnemyBarSimpleBlit )
 	{
@@ -32088,8 +32147,12 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBar(const int pla
 		}
 	}
 
+#endif
 	SDL_Surface* sprite = SDL_CreateRGBSurface(0, totalWidth, totalHeight, 32,
 		0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000);
+#ifdef BARONY_PS3
+	if (!sprite) return nullptr;
+#endif
 	for ( auto& img : frame->getImages() )
 	{
 		SDL_Surface* srcSurf = const_cast<SDL_Surface*>(Image::get(img->path.c_str())->getSurf());
@@ -32113,6 +32176,9 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBar(const int pla
 		pos.x += dmgFrame->getSize().x;
 		pos.y += dmgFrame->getSize().y;
 		pos.y += statusEffectOffsetY;
+#ifdef BARONY_PS3
+		if (barony::ui::fillBarRows(srcSurf, sprite, pos)) continue;
+#endif
 		SDL_BlitScaled(srcSurf, nullptr, sprite, &pos);
 	}
 	for ( auto& img : foregroundFrame->getImages() )
@@ -32126,6 +32192,9 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBar(const int pla
 		pos.x += foregroundFrame->getSize().x;
 		pos.y += foregroundFrame->getSize().y;
 		pos.y += statusEffectOffsetY;
+#ifdef BARONY_PS3
+		if (barony::ui::fillBarRows(srcSurf, sprite, pos)) continue;
+#endif
 		SDL_BlitScaled(srcSurf, nullptr, sprite, &pos);
 	}
 	for ( auto& img : skullFrame->getImages() )
@@ -32164,6 +32233,7 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBar(const int pla
 		SDL_BlitSurface(statusEffectSprite, nullptr, sprite, &pos);
 	}
 
+#ifndef BARONY_PS3
 	if ( !hashSurf && EnemyHPDamageBarHandler::bEnemyBarSimpleBlit )
 	{
 		enemyBarMapInsert(nameField->getText(), 
@@ -32181,10 +32251,15 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBar(const int pla
 			enemy_statusEffectsLowDuration5,
 			sprite);
 	}
+#endif
 	return sprite;
 }
 
+#ifdef BARONY_PS3
+SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBarStatusEffects(const int player, bool* failed)
+#else
 SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBarStatusEffects(const int player)
+#endif
 {
 	Entity* entity = uidToEntity(enemy_uid);
 	if ( entity && (entity->behavior != &actPlayer && entity->behavior != &actMonster) )
@@ -32210,6 +32285,7 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBarStatusEffects(
 	const int iconHeight = 32;
 	const int iconWidth = 32;
 
+#ifndef BARONY_PS3
 	SDL_Surface* hashSurf = nullptr;
 	if ( EnemyHPDamageBarHandler::bEnemyBarSimpleBlit )
 	{
@@ -32224,7 +32300,8 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBarStatusEffects(
 			enemy_statusEffectsLowDuration3,
 			enemy_statusEffectsLowDuration4,
 			enemy_statusEffectsLowDuration5,
-			(ticks % 25) >= 12);
+			enemyBarBlinkPhase(enemy_statusEffectsLowDuration1 | enemy_statusEffectsLowDuration2 |
+				enemy_statusEffectsLowDuration3 | enemy_statusEffectsLowDuration4 | enemy_statusEffectsLowDuration5));
 		if ( !hashSurf )
 		{
 			//messagePlayer(0, MESSAGE_DEBUG, "Hash for enemy effects not found!");
@@ -32235,6 +32312,7 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBarStatusEffects(
 		}
 	}
 
+#endif
 	int playernum = -1;
 	if ( entity && entity->behavior == &actPlayer )
 	{
@@ -32571,6 +32649,13 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBarStatusEffects(
 
 	SDL_Surface* sprite = SDL_CreateRGBSurface(0, (iconWidth + 2) * statusEffectIcons.size(), iconHeight + 2, 32,
 		0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000);
+#ifdef BARONY_PS3
+	if (!sprite)
+	{
+		*failed = true;
+		return nullptr;
+	}
+#endif
 
 	for ( auto& icon : statusEffectIcons )
 	{
@@ -32593,6 +32678,7 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBarStatusEffects(
 		currentX += (iconWidth + 2);
 	}
 
+#ifndef BARONY_PS3
 	if ( !hashSurf && EnemyHPDamageBarHandler::bEnemyBarSimpleBlit )
 	{
 		enemyBarEffectMapInsert(
@@ -32606,9 +32692,11 @@ SDL_Surface* EnemyHPDamageBarHandler::EnemyHPDetails::blitEnemyBarStatusEffects(
 			enemy_statusEffectsLowDuration3,
 			enemy_statusEffectsLowDuration4,
 			enemy_statusEffectsLowDuration5,
-			(ticks % 25) >= 12,
+			enemyBarBlinkPhase(enemy_statusEffectsLowDuration1 | enemy_statusEffectsLowDuration2 |
+				enemy_statusEffectsLowDuration3 | enemy_statusEffectsLowDuration4 | enemy_statusEffectsLowDuration5),
 			sprite);
 	}
+#endif
 	return sprite;
 }
 
@@ -32619,6 +32707,7 @@ EnemyHPDamageBarHandler::EnemyHPDetails::~EnemyHPDetails()
 		delete worldTexture;
 		worldTexture = nullptr;
 	}
+#ifndef BARONY_PS3
 	if ( !bEnemyBarSimpleBlit )
 	{
 		if ( worldSurfaceSpriteStatusEffects ) {
@@ -32630,7 +32719,40 @@ EnemyHPDamageBarHandler::EnemyHPDetails::~EnemyHPDetails()
 			worldSurfaceSprite = nullptr;
 		}
 	}
+#endif
 }
+
+#ifdef BARONY_PS3
+static void refreshEnemyBarTexture(EnemyHPDamageBarHandler::EnemyHPDetails& bar, int player,
+	Entity* entity, int width, int height, int hpWidth, int damageWidth, const char* name,
+	const std::vector<std::pair<Frame::image_t*, int>>& skulls)
+{
+	// Simple blit skips translucent skull layers entirely. Changes between
+	// two values below 255 do not require uploading another texture.
+	unsigned visible = 0;
+	for (const auto& skull : skulls)
+	{
+		visible <<= 1;
+		if (skull.first)
+		{
+			Uint8 r, g, b, a;
+			getColor(skull.first->color, &r, &g, &b, &a);
+			visible |= (a == 255);
+		}
+	}
+	const int form = entity && entity->behavior == &actPlayer ? int(entity->effectShapeshift) :
+		(entity && entity->behavior != &actMonster ? -2 : -1);
+	const bool blink = enemyBarBlinkPhase(bar.enemy_statusEffectsLowDuration1 |
+		bar.enemy_statusEffectsLowDuration2 | bar.enemy_statusEffectsLowDuration3 |
+		bar.enemy_statusEffectsLowDuration4 | bar.enemy_statusEffectsLowDuration5);
+	bar.barState.refresh(bar, player, {width, height, hpWidth, damageWidth, form, visible, blink,
+		{bar.enemy_statusEffects1, bar.enemy_statusEffects2, bar.enemy_statusEffects3,
+		 bar.enemy_statusEffects4, bar.enemy_statusEffects5, bar.enemy_statusEffectsLowDuration1,
+		 bar.enemy_statusEffectsLowDuration2, bar.enemy_statusEffectsLowDuration3,
+		 bar.enemy_statusEffectsLowDuration4, bar.enemy_statusEffectsLowDuration5}},
+		name, EnemyHPDamageBarHandler::bEnemyBarSimpleBlit);
+}
+#endif
 
 void Player::HUD_t::updateEnemyBar2(Frame* whichFrame, void* enemyHPDetails)
 {
@@ -33055,6 +33177,16 @@ void Player::HUD_t::updateEnemyBar2(Frame* whichFrame, void* enemyHPDetails)
 	}
 
 
+#ifdef BARONY_PS3
+	EnemyHPDamageBarHandler::bEnemyBarSimpleBlit = *cvar_enemybar_simple_blit;
+	// The second pass updates screen widgets only. The world bar was
+	// already uploaded by the primary pass using the same enemy details.
+	if (whichFrame == enemyBarFrame)
+	{
+		refreshEnemyBarTexture(*enemyDetails, player.playernum, entity, baseBg->pos.w,
+			whichFrame->getSize().h, hpProgress->pos.w, dmgProgress->pos.w, nameTxt->getText(), allSkulls);
+	}
+#else
 	bool oldBlitType = EnemyHPDamageBarHandler::bEnemyBarSimpleBlit;
 	EnemyHPDamageBarHandler::bEnemyBarSimpleBlit = *cvar_enemybar_simple_blit;
 
@@ -33126,8 +33258,7 @@ void Player::HUD_t::updateEnemyBar2(Frame* whichFrame, void* enemyHPDetails)
 		//float msTotal = 1000 * std::chrono::duration_cast<std::chrono::duration<double>>(blit4 - blit).count();
 		//printTextFormatted(font16x16_bmp, 8, 8 + 4 * 16, "Total: %.4f\n ms1: %.4f\n ms2: %.4f\nms3: %.4f", msTotal, ms1, ms2, ms3);
 	}
-
-
+#endif
 
 	whichFrame->setDisabled(true);
 	if ( !enemyDetails->displayOnHUD )
@@ -33154,8 +33285,10 @@ static ConsoleCommand ccmd_enemybar_dump_cache("/enemybar_dump_cache", "Dumps ca
 
 void EnemyHPDamageBarHandler::dumpCache()
 {
+#ifndef BARONY_PS3
 	enemyBarEffectMap.m.clear();
 	enemyBarMap.m.clear();
+#endif
 	for ( int i = 0; i < MAXPLAYERS; ++i )
 	{
 		enemyHPDamageBarHandler[i].HPBars.clear();
@@ -33510,6 +33643,12 @@ void Player::HUD_t::updateEnemyBar(Frame* whichFrame)
 		enemyDetails->animator.maxValue = enemyBar->maxValue;
 		enemyDetails->animator.fadeIn = enemyBar->fadeIn;
 		enemyDetails->animator.fadeOut = enemyBar->fadeOut;
+#ifdef BARONY_PS3
+		EnemyHPDamageBarHandler::bEnemyBarSimpleBlit = *cvar_enemybar_simple_blit;
+		refreshEnemyBarTexture(*enemyDetails, player.playernum, uidToEntity(enemyDetails->enemy_uid),
+			baseBg->pos.w, whichFrame->getSize().h, hpProgress->pos.w, dmgProgress->pos.w,
+			nameTxt->getText(), allSkulls);
+#else
 		if ( enemyDetails->worldTexture )
 		{
 			delete enemyDetails->worldTexture;
@@ -33523,6 +33662,7 @@ void Player::HUD_t::updateEnemyBar(Frame* whichFrame)
 		enemyDetails->worldSurfaceSprite = enemyDetails->blitEnemyBar(player.playernum, enemyDetails->worldSurfaceSpriteStatusEffects);
 		enemyDetails->worldTexture = new TempTexture();
 		enemyDetails->worldTexture->load(enemyDetails->worldSurfaceSprite, false, true);
+#endif
 	}
 
 	whichFrame->setDisabled(true);
@@ -35732,7 +35872,9 @@ void Player::SkillSheet_t::createSkillSheet()
 		legendText->setFont(descFont);
 		legendText->setHJustify(Field::justify_t::CENTER);
 
+#ifndef BARONY_PS3
 		skillBackground->setBlitChildren(true);
+#endif
 	}
 	
 	std::string promptFont = "fonts/pixel_maz.ttf#32#2";
@@ -35821,7 +35963,13 @@ void Player::SkillSheet_t::closeSkillSheet()
 	}
 }
 
+#ifdef BARONY_PS3
+// The software composite allocates and uploads a full panel on every
+// animation, scroll and selection change. Draw the cached widgets on RSX.
+static ConsoleVariable<bool> cvar_skillsheet_blit("/skillsheet_blit", false);
+#else
 static ConsoleVariable<bool> cvar_skillsheet_blit("/skillsheet_blit", true);
+#endif
 void Player::SkillSheet_t::openSkillSheet()
 {
 	player.GUI.previousModule = player.GUI.activeModule;
@@ -37687,6 +37835,20 @@ void sliderSkillsheetUpdateSelectorOnHighlight(const int player, Slider* slider)
 }
 
 static ConsoleVariable<bool> cvar_skillsheet_optimise("/skillsheet_optimise", true);
+
+static bool hasSkillPanel(const std::string& path)
+{
+#if defined(BARONY_PS3) && defined(BARONY_PS3_CONTENT_INDEX)
+	// Scrollbar visibility can force another layout with a different width.
+	// Probe the mounted index now and decode only the panel actually drawn.
+	const char* key = path.c_str() + std::strspn(path.c_str(), "*#");
+	return *cvar_skillsheet_optimise && PHYSFS_getRealDir(key);
+#else
+	auto* image = Image::get(path.c_str());
+	return image && image->getWidth() > 0 && *cvar_skillsheet_optimise;
+#endif
+}
+
 void Player::SkillSheet_t::processSkillSheet()
 {
 	//DebugTimers.addTimePoint("skill 1", "start");
@@ -37839,27 +38001,8 @@ void Player::SkillSheet_t::processSkillSheet()
 		leftWingAllSkillsImg->ontop = true;
 		auto rightWingAllSkillsImg = allSkillEntriesRight->findImage("bg wing all skills right");
 		rightWingAllSkillsImg->ontop = true;
-		int index = 0;
-		std::string leftBinary = "00000000";
-		std::string rightBinary = "00000000";
-		for ( auto& skillEntry : skillSheetData.skillEntries )
-		{
-			if ( index >= 8 && index < 16 )
-			{
-				if ( stats[player.playernum]->getModifiedProficiency(skillEntry.skillId) >= SKILL_LEVEL_LEGENDARY )
-				{
-					leftBinary[7 - (index - 8)] = '1';
-				}
-			}
-			else if ( index < 8 )
-			{
-				if ( stats[player.playernum]->getModifiedProficiency(skillEntry.skillId) >= SKILL_LEVEL_LEGENDARY )
-				{
-					rightBinary[7 - index] = '1';
-				}
-			}
-			++index;
-		}
+		std::string leftBinary, rightBinary;
+		skillWingVariants(player.playernum, leftBinary, rightBinary);
 		if ( bUseCompactSkillsView )
 		{
 			leftWingImg->path = "*#images/ui/SkillSheet/UI_Skills_Window_LeftCompact_04.png";
@@ -38569,8 +38712,7 @@ void Player::SkillSheet_t::processSkillSheet()
 				std::string staticImgPath = "*#images/ui/SkillSheet/UI_Skills_Desc_Full_";
 				staticImgPath += std::to_string(skillDescriptionBgFrame->getSize().w) + 'x' + std::to_string(skillDescriptionBgFrame->getSize().h) + ".png";
 
-				auto staticImg = Image::get(staticImgPath.c_str());
-				if ( staticImg && staticImg->getWidth() > 0 && *cvar_skillsheet_optimise )
+				if ( hasSkillPanel(staticImgPath) )
 				{
 					for ( auto img : skillDescriptionBgFrame->getImages() )
 					{
@@ -38793,8 +38935,7 @@ void Player::SkillSheet_t::processSkillSheet()
 							std::string staticImgPath = "*#images/ui/SkillSheet/UI_Skills_Eff_Full_";
 							staticImgPath += std::to_string(effectBgImgFrame->getSize().w) + 'x' + std::to_string(effectBgImgFrame->getSize().h) + ".png";
 
-							auto staticImg = Image::get(staticImgPath.c_str());
-							if ( staticImg && staticImg->getWidth() > 0 && *cvar_skillsheet_optimise )
+							if ( hasSkillPanel(staticImgPath) )
 							{
 								for ( auto img : effectBgImgFrame->getImages() )
 								{
@@ -39022,8 +39163,7 @@ void Player::SkillSheet_t::processSkillSheet()
 					std::string staticImgPath = "*#images/ui/SkillSheet/UI_Skills_LegendBox_Full_";
 					staticImgPath += std::to_string(legendPos.w) + 'x' + std::to_string(legendPos.h) + ".png";
 
-					auto staticImg = Image::get(staticImgPath.c_str());
-					if ( staticImg && staticImg->getWidth() > 0 && *cvar_skillsheet_optimise )
+					if ( hasSkillPanel(staticImgPath) )
 					{
 						for ( auto img : legendFrame->getImages() )
 						{
@@ -39063,8 +39203,7 @@ void Player::SkillSheet_t::processSkillSheet()
 					std::string staticImgPath = "*#images/ui/SkillSheet/UI_Skills_LegendBox100_Full_";
 					staticImgPath += std::to_string(legendPos.w) + 'x' + std::to_string(legendPos.h) + ".png";
 
-					auto staticImg = Image::get(staticImgPath.c_str());
-					if ( staticImg && staticImg->getWidth() > 0 && *cvar_skillsheet_optimise )
+					if ( hasSkillPanel(staticImgPath) )
 					{
 						for ( auto img : legendFrame->getImages() )
 						{
@@ -41696,6 +41835,9 @@ void Player::WorldUI_t::WorldTooltipDialogue_t::Dialogue_t::deactivate()
 	dialogueStrCurrent = "";
 	int langEntry = 0;
 	DialogueType_t dialogueType = DIALOGUE_NONE;
+#ifdef BARONY_PS3
+	dialogueTexture.reset();
+#endif
 	if ( dialogueTooltipSurface )
 	{
 		SDL_FreeSurface(dialogueTooltipSurface);
@@ -41813,6 +41955,9 @@ void Player::WorldUI_t::WorldTooltipDialogue_t::Dialogue_t::update()
 			animZ = std::min(1.5, animZ);
 			if ( alpha <= 0.0 )
 			{
+#ifdef BARONY_PS3
+				dialogueTexture.reset();
+#endif
 				if ( expired || singleDisplayDialogue )
 				{
 					deactivate();
@@ -41822,7 +41967,17 @@ void Player::WorldUI_t::WorldTooltipDialogue_t::Dialogue_t::update()
 		}
 	}
 
+#ifdef BARONY_PS3
+	// The string only grows by revealing a prefix. Replacing a message
+	// calls deactivate(), which discards both the pixels and the texture.
+	const auto visibleLength = dialogueStrCurrent.size();
+	// Several allies can taunt at once. Show each combat line immediately
+	// rather than rasterizing and uploading a new texture at 50 Hz per ally.
+	// Keep the original fade, expiry, position and normal dialogue timing.
+	if ( dialogueType == DIALOGUE_ATTACK || setting.textDelay <= 0 )
+#else
 	if ( setting.textDelay <= 0 )
+#endif
 	{
 		dialogueStrCurrent = dialogueStrFull;
 		dialogueStringLength = dialogueStrFull.size();
@@ -41851,7 +42006,13 @@ void Player::WorldUI_t::WorldTooltipDialogue_t::Dialogue_t::update()
 
 	if ( ticks != updatedThisTick )
 	{
-		blitDialogueTooltip();
+#ifdef BARONY_PS3
+		// Position, scale and opacity are applied by the sprite shader.
+		if ( !dialogueTooltipSurface || visibleLength != dialogueStrCurrent.size() )
+#endif
+		{
+			blitDialogueTooltip();
+		}
 	}
 	updatedThisTick = ticks;
 }
@@ -42014,6 +42175,9 @@ void Player::WorldUI_t::WorldTooltipDialogue_t::createDialogueTooltip(Uint32 uid
 
 SDL_Surface* Player::WorldUI_t::WorldTooltipDialogue_t::Dialogue_t::blitDialogueTooltip()
 {
+#ifdef BARONY_PS3
+	dialogueTexture.reset();
+#endif
 	auto& setting = WorldDialogueSettings_t::settings[dialogueType];
 	const int pointerExtraHeight = 16;
 	SDL_Rect tooltip{ 0, 0, dialogueField->getSize().w, dialogueField->getSize().h };

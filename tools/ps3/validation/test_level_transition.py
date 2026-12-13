@@ -32,6 +32,19 @@ void handleEvents() { ++loadingticks; }
 void drawClearBuffers() { layers = 0; }
 void GO_SwapBuffers(int) { assert(loading && layers == 7); ++flips; }
 struct Language { static int get(int i) { assert(i == 709); return i; } };
+static int opened, released;
+unsigned selectBackground(unsigned next) { return next; }
+void loadBackground(const char* name) {
+    assert(std::this_thread::get_id()==owner && opened==released);
+    ++opened;
+    scene = name;
+    keys.emplace(name);
+}
+void releaseBackground() { released=opened; }
+void drawBackground(SDL_Rect view, unsigned alpha) {
+    assert(opened > released && alpha && view.w==1280 && view.h==720 && layers==0);
+    ++layers;
+}
 struct Image {
     std::string name;
     static Image* get(const char* path) {
@@ -44,10 +57,8 @@ struct Image {
     void drawColor(const SDL_Rect* src, SDL_Rect dst, SDL_Rect view, unsigned alpha) {
         assert(alpha > 0 && view.w == 1280 && view.h == 720);
         assert(dst.x >= 0 && dst.y >= 0 && dst.x + dst.w <= view.w && dst.y + dst.h <= view.h);
-        if (name.find("backdrop") != std::string::npos) {
-            scene = name;
-            assert(!layers && dst.w == view.w && dst.h == view.h);
-        } else if (src) {
+        assert(name.find("backdrop") == std::string::npos);
+        if (src) {
             assert(src->w == dst.w && src->h == dst.h && dst.w > 0 && dst.w <= 1062);
             if (dst.h == 36) fill = dst.w;
             else assert(dst.h == 60 && dst.w == fill);
@@ -79,6 +90,7 @@ int main() {
         assert(drawLevelTransitionFade() && layers == 7 && keys.size() == before);
     }
     assert(!drawLevelTransitionFade());
+    assert(opened == 1 && released == 1);
     loading = true;
     createLevelLoadScreen(5);
     assert(scene != first && loading && flips == 9);
@@ -92,6 +104,7 @@ int main() {
     }
     destroyLoadingScreen();
     assert(flips == 22 && loading && fill == 80 * 1062 / 100);
+    assert(opened == 2 && released == 1);
     for (const auto& key : keys) std::puts(key.c_str());
 }
 """

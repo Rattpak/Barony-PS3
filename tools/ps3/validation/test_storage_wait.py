@@ -32,7 +32,7 @@ def main():
             body(savedata, "    Result run() {"))
         (out / "draw.inc").write_text(body(game, "static void profileWait(bool writing) {"))
         exe = out / "wait"
-        subprocess.run(["g++", "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror",
+        subprocess.run(["g++", "-std=c++17", "-pthread", "-DBARONY_PS3", "-Wall", "-Wextra", "-Werror",
                         "-I", str(out), "-I", str(PLATFORM / "storage"),
                         "-fsanitize=address,undefined", "-g", "-O1",
                         str(HERE / "storage_wait.cpp"), "-o", str(exe)], check=True)

@@ -16,6 +16,9 @@
 #endif
 #include <cassert>
 #include "items.hpp"
+#ifdef BARONY_PS3_POOL_STATS
+#include "engine/live_memory.hpp"
+#endif
 
 enum Monster : int;
 
@@ -311,6 +314,9 @@ enum KilledBy {
 };
 
 class Stat
+#ifdef BARONY_PS3_POOL_STATS
+	: private barony::memory::LivePayload<Stat>
+#endif
 {
 	Sint32 PROFICIENCIES[NUMPROFICIENCIES];
 	Uint8 EFFECTS[NUMEFFECTS];

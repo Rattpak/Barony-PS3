@@ -10,21 +10,64 @@
 #endif
 
 namespace barony::ui {
+// The first hit, callout and skill selection otherwise open dozens of files
+// during play. Keep compressed bytes across levels, keyed by mounted path.
+inline constexpr const char* hudPanels[] = {
+    "images/ui/HUD/lvluptext.png",
+    "images/ui/SkillSheet/Icons2/UI_Skills_Left_Full_00000000.png",
+    "images/ui/SkillSheet/Icons2/UI_Skills_Right_Full_00000000.png",
+    "images/ui/SkillSheet/UI_Skills_Icons_BG60_00.png",
+    "images/ui/SkillSheet/UI_Skills_Icons_BG00Select_00.png",
+    "images/ui/SkillSheet/UI_Skills_Icons_BG20Select_00.png",
+    "images/ui/SkillSheet/UI_Skills_Icons_BG60Select_00.png",
+    "images/ui/SkillSheet/UI_Skills_Icons_BG100Select_00.png",
+    "images/ui/Glyphs/Stick_PS_R_Down_00.png",
+    "images/ui/CharSheet/HUD_CharSheet_DEX_00.png",
+    "images/ui/CharSheet/HUD_CharSheet_INT_00.png",
+    "images/ui/CharSheet/HUD_CharSheet_CON_00.png",
+    "images/ui/CharSheet/HUD_CharSheet_STR_00.png",
+    "images/ui/CharSheet/HUD_CharSheet_PER_00.png",
+    "images/ui/CharSheet/HUD_CharSheet_CHA_00.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_End_Damaged.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_End_F00.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_Base_01.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_Mid_01.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_End_F01.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_Base_02.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_Mid_02.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_End_F02.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_Base_03.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_Mid_03.png",
+    "images/ui/HUD/allies/HUD_HPBar_Fill_End_F03.png",
+    "images/ui/TextBubbles/Textbox_NPC_TL.png",
+    "images/ui/TextBubbles/Textbox_NPC_T.png",
+    "images/ui/TextBubbles/Textbox_NPC_TR.png",
+    "images/ui/TextBubbles/Textbox_NPC_L.png",
+    "images/ui/TextBubbles/Textbox_NPC_Color.png",
+    "images/ui/TextBubbles/Textbox_NPC_R.png",
+    "images/ui/TextBubbles/Textbox_NPC_BL.png",
+    "images/ui/TextBubbles/Textbox_NPC_B.png",
+    "images/ui/TextBubbles/Textbox_NPC_BR.png",
+    "images/ui/TextBubbles/Textbox_NPC_Pointer.png",
+    "images/achievements/BARONY_ACH_NATURAL_BORN_LEADER.png",
+};
+
+struct PngView {
+    const void* data = nullptr;
+    unsigned size = 0;
+};
+
 // Single producer of immutable, indexed PNG bytes. Only the render thread
 // changes floors, submits paths, looks up results, or cancels a batch.
-template<class IO> class ItemPrefetch {
+template<class IO, unsigned Files = 24, unsigned Bytes = 312 * 1024> class ItemPrefetch {
 public:
-    static constexpr unsigned maxKeys = 24;
+    static constexpr unsigned maxKeys = Files;
     static constexpr unsigned stackSize = 64 * 1024;
-    static constexpr unsigned capacity = 312 * 1024;
+    static constexpr unsigned capacity = Bytes;
     struct Floor {
         std::uint32_t seed;
         int level;
         bool secret;
-    };
-    struct View {
-        const void* data = nullptr;
-        unsigned size = 0;
     };
 private:
     struct Entry {
@@ -98,7 +141,7 @@ public:
 
     // Borrowed only for the immediate, synchronous SDL decode. A miss,
     // partial read, or changed physical theme path takes the ordinary path.
-    View find(const char* path) const {
+    PngView find(const char* path) const {
         if (!live) return {};
         const unsigned n = published.load(std::memory_order_acquire);
         for (unsigned i = 0; i < n; ++i) {
@@ -137,6 +180,8 @@ struct ItemReader {
     }
 };
 inline ItemPrefetch<ItemReader> itemIcons;
+inline ItemPrefetch<ItemReader, 96, 512 * 1024> hudIcons;
 static_assert(sizeof(itemIcons) + itemIcons.stackSize <= 384 * 1024);
+static_assert(sizeof(hudIcons) + hudIcons.stackSize <= 608 * 1024);
 #endif
 } // namespace barony::ui

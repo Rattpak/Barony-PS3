@@ -13,11 +13,12 @@ These observations come from development builds on a physical PS3 running DEX fi
 | Area | Evidence and limits |
 | --- | --- |
 | Single player | Scripted play covered character creation, inventory, combat and eleven successive regular level exits. The Gnomish Mines were tested separately. |
-| Graphics | A scripted two-floor run at 1080p averaged 58.4 fps during movement, excluding loads and test captures. Busy rooms can still drop below 60 fps. |
+| Graphics | A scripted two-floor run at 1080p averaged 58.4 fps during movement, excluding loads and test captures. A 1.10 replay with three allies and ten rats averaged 33.3 fps during combat. |
 | Audio | Stereo output with streamed music and effects. A listener confirmed clear music and menu sounds on the console. |
 | Saves | Tested a cold reload, death, deletion of both save copies, score recording and restart. The death camera keeps moving while the save updates. Some profile operations still pause play. |
 | Controllers | DualShock 3 input uses Barony's controller bindings. Two virtual controllers exercised split screen. Extended play with two physical pads needs testing. |
 | Networking | A matching Windows build and PS3 each hosted a two-player LAN session. The [ZeroTier relay](tools/ps3/devtool/README.md#join-a-friends-pc-game-over-zerotier) passed local tests with simulated players. A live session with a retail PC host still needs testing. Steam matchmaking is unavailable. |
+| Memory | Free XDR stayed stable across 1,536 health bar updates in a development replay. The optional [Memory tab](tools/ps3/devtool/README.md#memory-pools) tracks usage by pool and flags sustained increases above your limits. |
 
 ## Where to start in the code
 

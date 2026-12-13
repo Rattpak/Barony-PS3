@@ -64,7 +64,22 @@ int main(int argc, char** argv) {
     CHECK(cache.begin({1, 2, true}));
     for (unsigned i = 0; i < Cache::maxKeys; ++i)
         CHECK(cache.add(std::to_string(i).c_str(), 1));
-    CHECK(cache.full() && !cache.add("25", 1));
+    CHECK(cache.full() && !cache.add("extra", 1));
+    static barony::ui::ItemPrefetch<Reader, 96, 512 * 1024> hud;
+    static_assert(sizeof(hud) + hud.stackSize <= 608 * 1024);
+    CHECK(hud.begin({0, 0, false}));
+    for (const char* path : barony::ui::hudPanels)
+        CHECK(hud.add(path, 1));
+    for (unsigned i = 0; i < 36; ++i)
+        CHECK(hud.add(std::to_string(i).c_str(), 1));
+    hud.start();
+    waitUntil(Reader::ended);
+    CHECK(!hud.begin({0, 0, false}));
+    for (const char* path : barony::ui::hudPanels)
+        CHECK(hud.find(path).size == 1);
+    hud.shutdown();
+    CHECK(Reader::joins == 1);
+    Reader::joins = 0;
 
     CHECK(cache.begin({2, 2, true}));
     CHECK(cache.add("ready", 7) && !cache.add("ready", 7));

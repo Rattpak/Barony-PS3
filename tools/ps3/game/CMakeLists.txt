@@ -71,6 +71,8 @@ add_executable(barony_ppu ${GAME_SOURCES}
 option(BARONY_PS3_DEVTOOL "Enable the optional direct-link monitor and game commands" OFF)
 if(BARONY_PS3_DEVTOOL)
     target_sources(barony_ppu PRIVATE "${platform}/dev/bridge.cpp" "${platform}/dev/game_adapter.cpp")
+    # All translation units that use Entity and Stat must see the same layout.
+    target_compile_definitions(barony_ppu PRIVATE BARONY_PS3_POOL_STATS)
     target_compile_definitions(barony_gpu PRIVATE BARONY_PS3_DEVTOOL)
     set_property(SOURCE "${platform}/dev/bridge.cpp" APPEND PROPERTY COMPILE_DEFINITIONS BARONY_PS3_DEVTOOL)
     set_property(SOURCE "${platform}/game.cpp" "${root}/src/game.cpp"
