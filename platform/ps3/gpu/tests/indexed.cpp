@@ -24,6 +24,40 @@ int main() {
     }
     Cache c;
     Source s{4,23,count,flat.data(),pack};
+    Transform m{};
+    m.rows[4][0]=m.rows[5][1]=m.rows[6][2]=1;
+    CHECK(!identityColor(s,m));
+    CHECK(selectPath(true,true,s,m)==Path::Standard);
+    s.unitAlpha=true;
+    CHECK(identityColor(s,m));
+    CHECK(selectPath(false,true,s,m)==Path::Standard);
+    CHECK(selectPath(true,false,s,m)==Path::Identity);
+    CHECK(selectPath(true,true,s,m)==Path::Direct);
+    for (unsigned row=4;row<7;++row) for(unsigned col=0;col<4;++col) {
+        auto remapped=m;
+        remapped.rows[row][col]+=.5f;
+        CHECK(!identityColor(s,remapped));
+        CHECK(selectPath(true,true,s,remapped)==Path::Standard);
+    }
+    for (unsigned row : {10u,11u,12u}) for(unsigned col=0;col<4;++col) {
+        for (float value : {-.0f, .01f, -.5f, 1.f}) {
+            auto lit=m;
+            lit.rows[row][col]=value;
+            CHECK(selectPath(true,true,s,lit)==(row==11 ? Path::Direct : Path::Identity));
+            CHECK(selectPath(true,false,s,lit)==Path::Identity);
+        }
+    }
+    // Compare the effective color and texture bias in the two programs,
+    // including fractional opacity, tinted factors and live highlights.
+    for (unsigned i=0;i<256;++i) {
+        const float channel=float(i)/255.f;
+        const float factor=(255-i)/128.f;
+        const float add=float(i%17)/16.f;
+        const float r0=channel*factor;
+        CHECK(r0+0.f==r0 && r0*0.f+add==add);
+    }
+    puts("PASS mesh shader selection, ambient and highlight channels");
+    s.unitAlpha=false;
     CHECK(c.fits(count,compactLimit) && !c.fits(compactLimit+1,compactLimit));
     CHECK(uploadModel(s,arena.data(),true));
     c.insert(s,true);

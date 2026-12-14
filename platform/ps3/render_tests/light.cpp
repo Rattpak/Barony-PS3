@@ -9,6 +9,7 @@
 #include <vector>
 
 using Sint32 = int;
+using Uint64 = std::uint64_t;
 using real_t = double;
 constexpr int MAXPLAYERS = 4, MAPLAYERS = 3, OBSTACLELAYER = 1, TRANSPARENT_TILE = 246;
 constexpr int Width = 41, Height = 36, MaxRadius = 32;
@@ -18,10 +19,10 @@ struct Map {
     int tiles[Width * Height * MAPLAYERS];
 } map;
 std::array<std::vector<vec4_t>, MAXPLAYERS + 1> lightmaps;
-struct light_t { vec4_t* tiles; };
+struct light_t { vec4_t* tiles; int radius, x, y, index; };
 static vec4_t tile[(2 * MaxRadius + 1) * (2 * MaxRadius + 1)];
 static light_t* newLight(int, int, int, int radius) {
-    static light_t light{tile};
+    static light_t light{tile, 0, 0, 0, 0};
     std::memset(tile, 0, (2 * radius + 1) * (2 * radius + 1) * sizeof(vec4_t));
     return &light;
 }
@@ -57,11 +58,27 @@ static void invoke(Fn fn, const Source& s, int x, int y, int index) {
 }
 static int checked = 0;
 static void compare(Source s, int x, int y, int index, int density) {
+    const int count = (s.radius * 2 + 1) * (s.radius * 2 + 1);
+    auto remove = [&](void (*destroy)(void*)) {
+        // The fixture's normal light is static. Give the real destructor
+        // a private copy of the contribution grid and its own light.
+        auto* light = static_cast<light_t*>(std::malloc(sizeof(light_t)));
+        auto* cells = static_cast<vec4_t*>(std::malloc(count * sizeof(vec4_t)));
+        std::memcpy(cells, tile, count * sizeof(vec4_t));
+        *light = {cells, s.radius, x, y, index};
+        if (s.r == 0.f) {
+            cells[0] = {-0.f, 0.f, -0.f, 0.f};
+            const int offset = (x - s.radius) * Height + y - s.radius;
+            if (offset >= 0 && offset < Width * Height) lightmaps[index][offset].x = -0.f;
+        }
+        destroy(light);
+    };
     reset(density);
     invoke(s.shadows ? desktop::lightSphereShadow : desktop::lightSphere, s, x, y, index);
-    const int count = (s.radius * 2 + 1) * (s.radius * 2 + 1);
     std::vector<vec4_t> expected(tile, tile + count);
     const auto layers = lightmaps;
+    remove(desktop::lightDeconstructor);
+    const auto removed = lightmaps;
     reset(density);
     invoke(s.shadows ? console::lightSphereShadow : console::lightSphere, s, x, y, index);
     for (int c = -1; c <= MAXPLAYERS; ++c) {
@@ -70,6 +87,14 @@ static void compare(Source s, int x, int y, int index, int density) {
         const int cells = c < 0 ? count : Width * Height;
         if (std::memcmp(a, b, cells * sizeof(vec4_t))) {
             std::fprintf(stderr, "FAIL light case=%d layer=%d x=%d y=%d radius=%d\n",
+                         checked, c, x, y, s.radius);
+            std::exit(2);
+        }
+    }
+    remove(console::lightDeconstructor);
+    for (int c = 0; c <= MAXPLAYERS; ++c) {
+        if (std::memcmp(removed[c].data(), lightmaps[c].data(), Width * Height * sizeof(vec4_t))) {
+            std::fprintf(stderr, "FAIL removal case=%d layer=%d x=%d y=%d radius=%d\n",
                          checked, c, x, y, s.radius);
             std::exit(2);
         }

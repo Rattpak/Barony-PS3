@@ -125,23 +125,31 @@
       <div class="poolTotals">
         <section class="panel">
           <div class="head"><h2>XDR · System</h2><b id="poolXdrFree">—</b></div>
-          <label for="poolXdr">Used<span id="poolXdr_txt">—</span></label>
+          <label for="poolXdr"><strong id="poolXdrPct">Used</strong><span id="poolXdr_txt">—</span></label>
           <progress id="poolXdr" max="1" value="0"></progress>
         </section>
         <section class="panel">
           <div class="head"><h2>RSX · Video</h2><b id="poolRsxFree">—</b></div>
-          <label for="poolRsx">Used<span id="poolRsx_txt">—</span></label>
+          <label for="poolRsx"><strong id="poolRsxPct">Used</strong><span id="poolRsx_txt">—</span></label>
           <progress id="poolRsx" max="1" value="0"></progress>
         </section>
       </div>
-      <section class="panel">
+      <section class="panel" id="poolPanel">
         <div class="head"><h2>Memory pools</h2><span id="poolStatus" role="status"></span></div>
         <p id="poolEmpty">Waiting for telemetry.</p>
-        <table id="poolTable" aria-label="Memory pools" hidden>
-          <thead><tr><th scope="col">Pool</th><th scope="col">Current</th><th scope="col">Peak</th><th scope="col">Floor Δ</th><th scope="col">Warn at</th><th scope="col">Status</th></tr></thead>
+        <table id="poolTable" aria-label="Memory pools" aria-describedby="poolNote" hidden>
+          <thead><tr>
+            <th scope="col"><button type="button" data-sort="label">Pool</button></th>
+            <th scope="col"><button type="button" data-sort="bytes">Current</button></th>
+            <th scope="col"><button type="button" data-sort="usage" title="Current usage as a percentage of Warn at">Usage</button></th>
+            <th scope="col"><button type="button" data-sort="peak">Peak</button></th>
+            <th scope="col"><button type="button" data-sort="delta" title="Change since entering this floor">Floor Δ</button></th>
+            <th scope="col"><button type="button" data-sort="warn" title="Advisory threshold set in pool_limits.json">Warn at</button></th>
+            <th scope="col"><button type="button" data-sort="severity" title="Sort by warning severity">Status</button></th>
+          </tr></thead>
           <tbody id="poolRows"></tbody>
         </table>
-        <p id="poolNote" hidden>Peak is the highest sample this session. Floor Δ starts at the first sample on this floor. Totals include untracked memory. Warnings are advisory.</p>
+        <p id="poolNote" hidden>Usage is a percentage of <strong>Warn at</strong>. Gray bars show the share of total XDR or RSX when warnings are off. Peak covers this session. Floor Δ starts at floor entry.</p>
       </section>
     </div>
     <div id="networkPanel" role="tabpanel" aria-labelledby="networkTab" hidden>

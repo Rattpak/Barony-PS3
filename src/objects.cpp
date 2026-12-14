@@ -132,6 +132,15 @@ void lightDeconstructor(void* data)
                         continue;
                     }
                     const auto& s = light->tiles[soff];
+#ifdef BARONY_PS3
+                    // Shadowed cells and cells beyond the falloff radius
+                    // contribute +0. Avoid touching five maps on every
+                    // flicker. A -0 component must still be subtracted.
+                    Uint64 bits[2];
+                    static_assert(sizeof(bits) == sizeof(s));
+                    memcpy(bits, &s, sizeof(bits));
+                    if (!(bits[0] | bits[1])) { continue; }
+#endif
                     const auto doff = (y + light->y - light->radius) + (x + light->x - light->radius) * map.height;
                     if (doff < 0 || doff >= mapsize) {
                         continue;

@@ -58,6 +58,12 @@ Open [Memory](http://127.0.0.1:57170/#memory) with Barony PS3 1.10 or later. Old
 
 **Current** is the last sample. **Peak** is the highest observed value in this session since the PC tool connected. **Floor Δ** shows the change since the first gameplay sample of this floor. Hover a size for exact bytes or a pool name for its settings key.
 
+**Usage** shows the current size as a percentage of **Warn at**. The bar turns yellow at 75%, orange at 90% and red at 100%. Values below 75% are green. The number can exceed 100% even when the bar is full. A gray bar shows the share of total XDR or RSX for a pool with warnings turned off.
+
+Select any column header to sort. Select it again to reverse the order. The browser remembers your choice. **Usage** starts with the highest percentages first. Missing values and pools without warning levels sort last in that column. Use **Current** to find the largest allocations across all pools.
+
+The XDR and RSX totals show the percentage used and the amount free. Both bars turn yellow at 75% used. XDR turns orange at 12 MiB free and red at 5 MiB free. RSX turns orange at 90% used and red at 97%. These colors leave the existing log and alert settings unchanged.
+
 The Entity and Stat rows count live object bodies. Their nested allocations are separate. UI metadata is an estimate. Other XDR includes executable code, stacks, unused heap space and allocations outside these counters. RSX rows cover texture payloads only. The total above the table also includes non-texture allocations. The tool never walks the heap or traces individual allocations.
 
 **High** marks a reading at or above the threshold. Three consecutive readings in play or pause trigger a warning in the table, tab and log. To prevent repeated warnings the reading must fall below 90% of the threshold before it can trigger again. A warning changes no game settings and evicts nothing.

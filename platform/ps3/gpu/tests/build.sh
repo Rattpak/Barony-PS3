@@ -48,6 +48,6 @@ if grep -aEq 'flip-(stream|overlap)\.txt|BNY_(STREAM|FLIP|FIFO)|fifo-(4096|arena
     echo "Debug FIFO experiment in release" >&2
     exit 1
 fi
-for binary in clip.vpo mesh.vpo solid.fpo modulate.fpo lit.vpo compose.fpo scene_{solid,modulate,compose}.fpo; do
+for binary in clip.vpo mesh.vpo mesh_identity.vpo mesh_direct.vpo solid.fpo modulate.fpo lit.vpo compose.fpo scene_{solid,modulate,compose}.fpo; do
     cmp "$out/Debug/gpu/$binary" "$out/Release/gpu/$binary"
 done

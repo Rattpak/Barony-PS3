@@ -78,6 +78,7 @@ bool draw(const State &, const Vertex *, size_t count); // triangle list
 bool draw(const State &, const Vertex *, size_t count, const Bias *);
 // Scene-only tone mapping after texture modulation and signed bias.
 bool drawScene(const State &, const Vertex *, size_t count, const Bias *);
+bool primeDepth(const State &, const Vertex *, size_t count);
 bool clear(const State &, uint32_t argb, bool color, bool depth);
 // Synchronous, top row first, RGBA8. Explicit reads preserve the binding.
 bool readTargetPixels(uint32_t handle, Rect rect, uint8_t *rgba, size_t pitch);

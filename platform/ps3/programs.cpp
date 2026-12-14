@@ -31,14 +31,32 @@ constexpr const char* fields[]={
 };
 static_assert(sizeof(fields)/sizeof(fields[0])==br::Count);
 
+// Locations are identical across all precompiled programs. Use the first
+// few characters to narrow the candidates without allocating std::strings.
+constexpr unsigned bucket(const char* name) {
+    unsigned h=0;
+    for(unsigned i=0;i<5 && name[i];++i) h=h*33u+unsigned(name[i]);
+    return h%64;
+}
+struct Locations {
+    int heads[64]{}, next[br::Count]{};
+    constexpr Locations() {
+        for(int i=0;i<br::Count;++i) {
+            auto& first=heads[bucket(fields[i])];
+            next[i]=first;
+            first=i+1;
+        }
+    }
+};
+constexpr Locations locations{};
+
 void setField(GLint index,int count,const float* v,int length) {
     if(index==-1) return;
-    const auto it=ctx.programs.find(ctx.program);
-    if(it==ctx.programs.end() || index<0 || index>=br::Count || !v || count!=1) {
+    if(!ctx.bound || index<0 || index>=br::Count || !v || count!=1) {
         fail(GL_INVALID_OPERATION);
         return;
     }
-    auto& value=it->second.u[index];
+    auto& value=ctx.bound->u[index];
     std::copy_n(v,length,value.v);
     if(index==br::Brightness && length==1){
         value[1]=value[2]=v[0];
@@ -88,18 +106,18 @@ bool Shader::link() {
     return p.linked;
 }
 bool Shader::bind(){
-    if(!program || !ctx.programs.at(program).linked){unbind();return false;}
+    if(program && ctx.program==program && ctx.bound && ctx.bound->linked) return true;
+    auto it=ctx.programs.find(program);
+    if(!program || it==ctx.programs.end() || !it->second.linked){unbind();return false;}
     ctx.program=program;
+    ctx.bound=&it->second;
     return true;
 }
-void Shader::unbind(){ctx.program=0;}
+void Shader::unbind(){ctx.program=0;ctx.bound=nullptr;}
 int Shader::uniform(const char* key) {
-    const auto existing=uniforms.find(key);
-    if(existing!=uniforms.end()) return existing->second;
-    for(int i=0;i<br::Count;i++) if(!std::strcmp(key,fields[i])){
-        uniforms.emplace(key,i);
-        return i;
-    }
+    if(!key) return -1;
+    for(int n=locations.heads[bucket(key)];n;n=locations.next[n-1])
+        if(!std::strcmp(key,fields[n-1])) return n-1;
     return -1;
 }
 

@@ -57,6 +57,7 @@ namespace ppu {
 #include "sight.inc"
 }
 #include "grid.inc"
+#include "collision_tiles.inc"
 struct Ray {
     Entity* actor;
     double x,y,angle;
@@ -76,6 +77,14 @@ int main() {
             if (r==2 && x==20 && y==137)
                 std::printf("PASS 5x5 probe capacity %zu -> %zu\n",expected.capacity(),actual.capacity());
         }
+    for (double x : {-80., -33., -16.5, -0.9, 0., 14.5, 16., 255., 4079., 4096., 4128.})
+        for (int y = -64; y <= 4160; ++y) {
+            const auto expected = TileEntityList.getEntitiesWithinRadius(int(x)>>4, y>>4, 2);
+            const CollisionTiles nearby(x,y), client(x,y,true);
+            if (!std::equal(expected.begin(), expected.end(), nearby.begin(), nearby.end())
+                || client.end()-client.begin() != 1 || *client.begin() != map.entities) std::abort();
+        }
+    std::puts("PASS 46475 matching collision probes and client fallbacks");
     std::mt19937 rng(371970);
     Entity actors[640]{};
     node_t entries[640][3]{};
@@ -157,6 +166,8 @@ if __name__ == "__main__":
     entity = (root / "src/entity.cpp").read_text()
     grid_start = entity.index("list_t* TileEntityListHandler::getTileList(")
     grid_end = entity.index("/* returns list of entities within a radius around entity", grid_start)
+    tiles = src.index("class CollisionTiles {")
+    tiles_end = src.index("\n};", tiles) + 3
     flags = "\n".join(line for line in header.splitlines() if line.startswith("#define LINETRACE_"))
     begin = src.index("Entity* findEntityInLine(")
     end = src.index("\n/*---", begin)
@@ -164,6 +175,7 @@ if __name__ == "__main__":
         out = Path(tmp)
         (out / "flags.inc").write_text(flags)
         (out / "grid.inc").write_text(entity[grid_start:grid_end])
+        (out / "collision_tiles.inc").write_text(src[tiles:tiles_end])
         (out / "sight.inc").write_text(src[begin:end])
         (out / "test.cpp").write_text(FIXTURE)
         for mode in (["-O2", "-DNDEBUG"], ["-O1", "-fsanitize=address,undefined", "-no-pie"]):

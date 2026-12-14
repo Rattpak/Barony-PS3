@@ -62,6 +62,8 @@
 #include "platform/ps3/storage/progress.hpp"
 #ifdef BARONY_PS3_DEBUG_PROFILE
 #include "platform/ps3/metrics/metrics.hpp"
+#include "platform/ps3/metrics/scene_check.hpp"
+#include "platform/ps3/gpu/gpu.hpp"
 #include "platform/ps3/metrics/engine.hpp"
 #include "platform/ps3/pad/physical.hpp"
 #include "platform/ps3/metrics/entities.hpp"
@@ -672,13 +674,12 @@ void TimerExperiments::updateClocks()
 	}
 
 #ifdef BARONY_PS3
-	// updateClocks runs on the main thread. Reuse storage, never entity
-	// pointers, across frames and map changes.
-	static std::vector<Entity*> entitiesToInterpolate;
-	entitiesToInterpolate.clear();
+	// Each entity integrates independently. Replay the same steps for each
+	// one while its state is hot, instead of scanning the entire map for
+	// each step, blending pass and position swap.
+	const auto firstStep = timepoint;
 #else
 	std::vector<Entity*> entitiesToInterpolate;
-#endif
 	for ( node_t* node = map.entities->first; node != nullptr; node = node->next )
 	{
 		Entity* entity = (Entity*)node->element;
@@ -687,6 +688,7 @@ void TimerExperiments::updateClocks()
 			entitiesToInterpolate.push_back(entity);
 		}
 	}
+#endif
 
 	while ( accumulator >= dt )
 	{
@@ -700,6 +702,7 @@ void TimerExperiments::updateClocks()
 			integrate(cameraCurrentState[i].pitch, timepoint, dt);
 			integrate(cameraCurrentState[i].roll, timepoint, dt);
 		}
+#ifndef BARONY_PS3
 		for ( auto& entity : entitiesToInterpolate )
 		{
 			entity->lerpPreviousState = entity->lerpCurrentState;
@@ -710,6 +713,7 @@ void TimerExperiments::updateClocks()
 			integrate(entity->lerpCurrentState.pitch, timepoint, dt);
 			integrate(entity->lerpCurrentState.roll, timepoint, dt);
 		}
+#endif
 		timepoint += dt;
 		accumulator -= dt;
 	}
@@ -740,8 +744,28 @@ void TimerExperiments::updateClocks()
 		//real_t adiff = a2 - a1;
 		//cameraRenderState[i].yaw.position = a1 + alpha * (fmod(3 * PI + fmod(adiff, 2 * PI), 2 * PI) - PI);
 	}
+#ifdef BARONY_PS3
+	for ( auto* node = map.entities->first; node; node = node->next )
+	{
+		auto* entity = static_cast<Entity*>(node->element);
+		if ( !entity->bUseRenderInterpolation ) { continue; }
+		auto& current = entity->lerpCurrentState;
+		for ( auto step = firstStep; step < timepoint; step += dt )
+		{
+			// Only the last snapshot is consumed. Do not collapse multiple
+			// integration steps into one multiply, which changes rounding.
+			if ( step + dt == timepoint ) { entity->lerpPreviousState = current; }
+			integrate(current.x, step, dt);
+			integrate(current.y, step, dt);
+			integrate(current.z, step, dt);
+			integrate(current.yaw, step, dt);
+			integrate(current.pitch, step, dt);
+			integrate(current.roll, step, dt);
+		}
+#else
 	for ( auto& entity : entitiesToInterpolate )
 	{
+#endif
 		entity->lerpRenderState = entity->lerpCurrentState * alpha + entity->lerpPreviousState * (1.0 - alpha);
 		// make sure these are limited to prevent large jumps
 		entity->lerpCurrentState.yaw.normalize(0, 2 * PI);
@@ -758,6 +782,13 @@ void TimerExperiments::updateClocks()
 		entity->lerpRenderState.yaw.normalize(0, 2 * PI);
 		entity->lerpRenderState.roll.normalize(0, 2 * PI);
 		entity->lerpRenderState.pitch.normalize(0, 2 * PI);
+#ifdef BARONY_PS3
+		// The draw loop restores the simulation positions after all cameras.
+		entity->lerp_ox = entity->x;
+		entity->lerp_oy = entity->y;
+		entity->x = entity->lerpRenderState.x.position * 16.0;
+		entity->y = entity->lerpRenderState.y.position * 16.0;
+#endif
 	}
 }
 
@@ -1772,6 +1803,16 @@ void gameLogic(void)
 #endif
 				nextnode = node->next;
 				entity = (Entity*)node->element;
+#if defined(BARONY_PS3) && defined(__PPU__)
+				// Warm the next entity while the current behavior executes.
+				// No reference survives a callback that mutates the list.
+				if (nextnode && nextnode->element) {
+					auto* upcoming = static_cast<Entity*>(nextnode->element);
+					__builtin_prefetch(&upcoming->behavior);
+					__builtin_prefetch(&upcoming->ranbehavior);
+					__builtin_prefetch(&upcoming->x);
+				}
+#endif
 				if ( entity && !entity->ranbehavior )
 				{
 					if ( !gamePaused || (multiplayer && !client_disconnected[0]) )
@@ -6793,6 +6834,13 @@ void drawAllPlayerCameras() {
 			DebugStats.drawWorldT2 = std::chrono::high_resolution_clock::now();
 			occlusionCulling(map, camera);
 			glBeginCamera(&camera, true, map);
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
+            const bool compareScene = !c && barony::scene_check::request >= 0;
+            if (compareScene) {
+                barony::scene_check::reference = true;
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            }
+#endif
 
 			// shared minimap progress
 			if ( !splitscreen/*gameplayCustomManager.inUse() && gameplayCustomManager.minimapShareProgress && !splitscreen*/ )
@@ -6949,6 +6997,26 @@ void drawAllPlayerCameras() {
 
 			DebugStats.drawWorldT5 = std::chrono::high_resolution_clock::now();
 			drawEntities3D(&camera, REALCOLORS);
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
+            if (compareScene) {
+                // Same camera, tick, animation and lightmap. Dither updates are
+                // tick-gated. Draw the second scene before HUD composition.
+                namespace check = barony::scene_check;
+                const auto captureScene = [](const char* name) {
+                    char path[80];
+                    std::snprintf(path, sizeof path, "/app_home/scene-%d-%s.ppm", check::request, name);
+                    if (!barony::gpu::capture(path)) check::failed = true;
+                };
+                captureScene("reference");
+                check::reference = false;
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                glDrawWorld(&camera, REALCOLORS);
+                drawEntities3D(&camera, REALCOLORS);
+                captureScene("optimized");
+                std::printf("BNY_SCENE pair=%d tick=%u ok=%d\n", check::request, unsigned(ticks), !check::failed);
+                check::request = -1;
+            }
+#endif
 			glEndCamera(&camera, true, map);
 #ifdef BARONY_PS3_DEBUG_PROFILE
             ps3timing::loop.work.camera(DebugStats);
@@ -8111,6 +8179,7 @@ int main(int argc, char** argv)
 						}
 					}
 					TimerExperiments::updateClocks();
+#ifndef BARONY_PS3
 					//std::string timerOutput = TimerExperiments::render(TimerExperiments::cameraRenderState[0].yaw);
 					//cameras[0].x = players[0]->entity->x / 16.0;//TimerExperiments::cameraRenderState.x.position;
 					//cameras[0].y = players[0]->entity->y / 16.0;//TimerExperiments::cameraRenderState.y.position;
@@ -8127,6 +8196,7 @@ int main(int argc, char** argv)
 							entity->y = entity->lerpRenderState.y.position * 16.0;
 						}
 					}
+#endif
 				}
 
 

@@ -23,10 +23,14 @@
 #include "platform/ps3/pad/controller.hpp"
 #include <chrono>
 #ifdef BARONY_PS3_DEBUG_PROFILE
+#include <cstdio>
+#include <cstring>
 #include "combat_probe.hpp"
 #include "platform/ps3/debug_marker.hpp"
 #include "platform/ps3/game.hpp"
 #include "platform/ps3/metrics/engine.hpp"
+#include "platform/ps3/metrics/scene_check.hpp"
+#include "platform/ps3/world_cover.hpp"
 #include "platform/ps3/metrics/metrics.hpp"
 #ifdef BARONY_PS3_CONTENT_INDEX
 #include "platform/ps3/content/index.h"
@@ -488,6 +492,9 @@ Uint32 hashTiles() {
     return hash;
 }
 #ifdef BARONY_PS3_DEBUG_PROFILE
+#if !defined(BARONY_NATIVE_GAME) && !defined(NDEBUG)
+#include "labyrinth_probe.hpp"
+#endif
 // Opt-in walk variant for an isolated copy of a single-player save. Use
 // the real skills UI and level loader, without timed screenshot readbacks.
 struct TransitionProbe {
@@ -509,6 +516,7 @@ struct TransitionProbe {
                 stressBars = barony::debug::requested(f);
                 std::fclose(f);
             }
+            if (!labyrinth.configure() || (labyrinth.enabled && stressBars)) return fail("probe_config");
 #endif
             for (int i = 0; i < SAVE_GAMES_MAX; ++i) {
                 if (!saveGameExists(true, i)) continue;
@@ -553,6 +561,9 @@ struct TransitionProbe {
             currentlevel != walk.first + int(landed) || (!landed && mapseed != sourceSeed) ||
             !players[0] || !players[0]->entity || !stats[0] || stats[0]->HP <= 0 ||
             !map.width || !map.height || !map.tiles || !map.entities->first) return fail("probe_floor");
+#if !defined(BARONY_NATIVE_GAME) && !defined(NDEBUG)
+        if (labyrinth.enabled) return labyrinth.update();
+#endif
         auto& sheet = players[0]->skillSheet;
         switch (phase) {
         case Baseline:

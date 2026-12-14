@@ -23,6 +23,9 @@
 #include "../ui/Image.hpp"
 #include "../colors.hpp"
 #include "consolecommand.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/metrics/hud.hpp"
+#endif
 
 /*-------------------------------------------------------------------------------
 
@@ -132,21 +135,65 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
         minimap_shader.link();
     }
 
+#ifdef BARONY_PS3
+	// Retain one square surface per player. Its pixels are the last map
+	// uploaded, so changing the camera or moving a marker costs no upload.
+	auto& minimapSurface = minimapSurfaces[player];
+	if (mapGCD <= 0 || mapGCD > MINIMAP_MAX_DIMENSION) return;
+	bool changed = !minimapSurface || minimapSurface->w != mapGCD;
+	if (changed) {
+		if (minimapSurface) SDL_FreeSurface(minimapSurface);
+		minimapSurface = SDL_CreateRGBSurface(0, mapGCD, mapGCD, 32,
+			0xff000000, 0x00ff0000, 0x0000ff00, 0x000000ff);
+	}
+	if (!minimapSurface || SDL_LockSurface(minimapSurface)) return;
+	const auto setTile = [&](int x, int y, Uint32 color) {
+		auto* row = static_cast<Uint8*>(minimapSurface->pixels) + y * minimapSurface->pitch;
+		auto& dst = reinterpret_cast<Uint32*>(row)[x];
+		if (changed || dst != color) {
+			changed = true;
+			dst = color;
+		}
+	};
+#else
 	// create a new minimap image
 	SDL_Surface* minimapSurface = SDL_CreateRGBSurface(0, mapGCD, mapGCD, 32,
 		0xff000000, 0x00ff0000, 0x0000ff00, 0x000000ff);
 	assert(minimapSurface);
 	SDL_LockSurface(minimapSurface);
+#endif
 
 	std::vector<Entity*> entityPointsOfInterest;
 	std::unordered_set<int> customWalls;
+#ifdef BARONY_HUD_TRACE
+	auto& trace = barony::metrics::hud;
+	if (trace.sampling) trace.mapStart = barony::metrics::engine::Clock::now();
+#endif
 	// get special points of interest (exits, items, revealed monsters, etc)
+#if defined(BARONY_PS3) && defined(__PPU__)
+	// The PPU has to follow separately allocated list nodes and entities.
+	// Fetch only the lines used by this scan, ahead of the current node.
+	auto* ahead = map.entities->first;
+	for (int n = 0; n < 4 && ahead; ++n) ahead = ahead->next;
+#endif
 	for ( node_t* node = map.entities->first; node != NULL; node = node->next )
 	{
+#if defined(BARONY_PS3) && defined(__PPU__)
+		if (ahead) {
+			const auto* next = static_cast<const Entity*>(ahead->element);
+			__builtin_prefetch(next);
+			__builtin_prefetch(&next->sprite);
+			__builtin_prefetch(&next->behavior);
+			__builtin_prefetch(&next->flags[SPRITE]);
+			__builtin_prefetch(&next->skill[28]);
+			ahead = ahead->next;
+		}
+#endif
 		Entity* entity = (Entity*)node->element;
+		const int showDuration = entity->getEntityShowOnMapDuration();
 		if ( entity->flags[SPRITE] )
 		{
-			if ( entity->getEntityShowOnMapDuration() == 0 )
+			if ( showDuration == 0 )
 			{
 				continue;
 			}
@@ -195,7 +242,7 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 					}
 				}
 			}
-			else if ( entity->isDamageableCollider() && entity->colliderHideMonster != 0 )
+			else if ( entity->behavior == &actColliderDecoration && entity->isDamageableCollider() && entity->colliderHideMonster != 0 )
 			{
 				entityPointsOfInterest.push_back(entity);
 			}
@@ -217,12 +264,12 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 			{
 				entityPointsOfInterest.push_back(entity);
 			}
-			else if ( entity->getEntityShowOnMapDuration() > 0 )
+			else if ( showDuration > 0 )
 			{
 				entityPointsOfInterest.push_back(entity);
 			}
 		}
-		if ( entity->getEntityShowOnMapDuration() > 0 && lastMapTick != ticks )
+		if ( showDuration > 0 && lastMapTick != ticks )
 		{
 			// only decrease the entities' shown duration when the global game timer passes a tick
 			// (drawMinimap doesn't follow game tick intervals)
@@ -230,11 +277,32 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 		}
 	}
 
+#ifdef BARONY_HUD_TRACE
+	trace.split(trace.scan, trace.mapStart);
+#endif
 	const int xmin = ((int)map.width - mapGCD) / 2;
 	const int xmax = map.width - xmin;
 	const int ymin = ((int)map.height - mapGCD) / 2;
 	const int ymax = map.height - ymin;
 	bool checkedDaedalusEvent = false;
+#ifdef BARONY_PS3
+	// Most frames only need a palette lookup. Keep the reveal callbacks
+	// and highlight expiry in their original order when a reveal is active.
+	if (minimapHighlights.empty() && map.width == map.height) {
+		const Uint8 bg = 255 * ((100 - minimapTransparencyBackground) / 100.f);
+		const Uint8 fg = 255 * ((100 - minimapTransparencyForeground) / 100.f);
+		const Uint32 colors[] = {makeColor(0, 64, 64, bg), makeColor(0, 128, 128, fg),
+			makeColor(0, 255, 255, fg), makeColor(64, 64, 64, fg), makeColor(128, 128, 128, fg)};
+		for (int y = 0; y < mapGCD; ++y) {
+			for (int x = 0; x < mapGCD; ++x) {
+				unsigned index = minimap[y][x];
+				if ((index == 1 || index == 3) && !customWalls.empty() && customWalls.count(x + y * 10000))
+					++index;
+				setTile(x, y, index < 5 ? colors[index] : 0);
+			}
+		}
+	} else
+#endif
 	for ( int x = xmin; x < xmax; ++x ) {
 		for ( int y = ymin; y < ymax; ++y ) {
 			Uint32 color = 0;
@@ -348,11 +416,31 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 					}
 				}
 			}
+#ifdef BARONY_PS3
+			setTile(x - xmin, y - ymin, color);
+#else
 			putPixel(minimapSurface, x - xmin, y - ymin, color);
+#endif
 		}
 	}
 
 	// upload minimap image to an OpenGL texture, if it is different
+#ifdef BARONY_PS3
+	// Centering with integer division can leave one clear row or column.
+	if (xmax - xmin < mapGCD)
+		for (int y = 0; y < mapGCD; ++y) setTile(mapGCD - 1, y, 0);
+	if (ymax - ymin < mapGCD)
+		for (int x = 0; x < mapGCD; ++x) setTile(x, mapGCD - 1, 0);
+	SDL_UnlockSurface(minimapSurface);
+	auto& texture = minimapTextures[player];
+	if (!texture) texture = new TempTexture();
+	if (changed || texture->w != mapGCD) {
+		// TempTexture publishes dimensions after a successful conversion.
+		texture->w = 0;
+		texture->load(minimapSurface, false, true);
+		if (!texture->w) return;
+	}
+#else
 	if ( minimapSurfaces[player] ) {
 		SDL_LockSurface(minimapSurfaces[player]);
 	}
@@ -380,7 +468,11 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 		SDL_FreeSurface(minimapSurface);
 		minimapSurface = nullptr;
 	}
+#endif
     
+#ifdef BARONY_HUD_TRACE
+	trace.split(trace.raster, trace.mapStart);
+#endif
     auto tex = minimapTextures[player];
 	Image::draw(tex->texid, tex->w, tex->h, nullptr, rect,
         SDL_Rect{0, 0, Frame::virtualScreenX, Frame::virtualScreenY}, 0xffffffff);
@@ -1281,6 +1373,9 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 		const real_t ang = entity->yaw;
 		drawTriangle(x, y, ang, size, rect, color, true);
 	}
+#ifdef BARONY_HUD_TRACE
+	trace.split(trace.markers, trace.mapStart);
+#endif
 }
 
 void minimapPingAdd(const int srcPlayer, const int destPlayer, MinimapPing newPing)

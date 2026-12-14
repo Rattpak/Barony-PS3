@@ -117,16 +117,129 @@ function amount(bytes, signed=false) {
     fmt(value/1024,1)+" KiB" : fmt(value/1048576,2)+" MiB");
 }
 
+function poolTotal(id,used,total) {
+  const valid=memory(id,used,total), free=total-used, ratio=used/total;
+  const panel=$(id).closest(".panel");
+  // Match the bridge's low and critical XDR warnings. RSX has no such
+  // events, so use occupancy for its visual scale.
+  const xdr=id==="poolXdr";
+  panel.dataset.tone=!valid ? "off" :
+    (xdr ? free<=5*1048576 : ratio>=.97) ? "high" :
+    (xdr ? free<=12*1048576 : ratio>=.90) ? "near" : ratio>=.75 ? "watch" : "ok";
+  text(id+"Free",valid ? amount(free)+" free" : null);
+  text(id+"Pct",valid ? fmt(100*ratio,1)+"% used" : "Used");
+}
+
+const poolHeaders=Array.from($("poolTable").querySelectorAll("button[data-sort]"));
+let sortKey="usage", descending=true;
+try {
+  const saved=localStorage.getItem("barony.poolSort")?.split("/");
+  if(saved && poolHeaders.some(b=>b.dataset.sort===saved[0])) {
+    sortKey=saved[0];
+    descending=saved[1]==="desc";
+  }
+} catch { /* The browser may limit local storage. */ }
+
+function markPoolSort() {
+  for(const button of poolHeaders) {
+    const th=button.closest("th");
+    if(button.dataset.sort===sortKey) th.setAttribute("aria-sort",descending ? "descending" : "ascending");
+    else th.removeAttribute("aria-sort");
+  }
+}
+markPoolSort();
+for(const button of poolHeaders) button.onclick=()=>{
+  const key=button.dataset.sort;
+  descending=key===sortKey ? !descending : key!=="label";
+  sortKey=key;
+  try { localStorage.setItem("barony.poolSort",key+(descending ? "/desc" : "/asc")); } catch {}
+  markPoolSort();
+  showPools(snapshot);
+};
+
+function comparePools(a,b) {
+  const x=a[sortKey], y=b[sortKey];
+  // Missing deltas and disabled limits stay below measured values in
+  // either direction. Equal values retain the stable order from the PC.
+  if(x==null || y==null) return Number(x==null)-Number(y==null);
+  const order=sortKey==="label" ? x.localeCompare(y) : x-y;
+  return descending ? -order : order;
+}
+
+const poolStates=[
+  {tone:"ok",status:"OK",hint:"Below 75% of the warning level"},
+  {tone:"watch",status:"Watch",hint:"At least 75% of the warning level"},
+  {tone:"near",status:"Near",hint:"At least 90% of the warning level"},
+  {tone:"high",status:"High",hint:"At or above the warning level"},
+  {tone:"high",status:"Warning",hint:"Sustained warning · clears below 90% of the warning level"}
+];
+const unmonitored={tone:"off",status:"Off",hint:"No warning level configured for this pool"};
+
+function describePool(p) {
+  const usage=p.warn>0 ? p.bytes/p.warn : null;
+  // An actual alert stays latched until the bridge re-arms below 90%.
+  const severity=usage==null ? null : p.alert ? 4 : usage>=1 ? 3 : usage>=.9 ? 2 : usage>=.75 ? 1 : 0;
+  return {...p,usage,severity,...(poolStates[severity] ?? unmonitored)};
+}
+
+function makePoolRow(p) {
+  const row=document.createElement("tr"), name=document.createElement("th");
+  row.dataset.pool=p.id;
+  row.classList.toggle("video",p.space==="RSX");
+  name.scope="row";
+  name.title=p.detail+" · pool_limits.json key · "+p.id;
+  const tag=document.createElement("span");
+  tag.textContent=p.space;
+  name.append(tag," "+p.label);
+  row.append(name);
+  for(const button of poolHeaders.slice(1)) row.insertCell().dataset.label=button.textContent;
+  const bar=document.createElement("progress");
+  bar.max=1;
+  bar.setAttribute("aria-label",p.label+" usage");
+  row.cells[2].className="usage";
+  row.cells[2].append(bar,document.createElement("span"));
+  return row;
+}
+
+function updatePoolRow(row,p,stats) {
+  if(row.dataset.tone!==p.tone) row.dataset.tone=p.tone;
+  for(const [col,n] of [[1,p.bytes],[3,p.peak],[4,p.delta],[5,p.warn]]) {
+    const cell=row.cells[col], key=n==null ? "" : String(n);
+    if(cell.dataset.bytes===key) continue;
+    cell.dataset.bytes=key;
+    cell.textContent=amount(n,col===4);
+    cell.title=n==null ? "" : fmt(n)+" bytes";
+  }
+  const cell=row.cells[2], bar=cell.firstElementChild, value=cell.lastElementChild;
+  const total=p.space==="XDR" ? stats.xdr_total : stats.rsx_total;
+  const ratio=p.usage ?? (total>0 ? p.bytes/total : null);
+  const key=ratio+"/"+p.warn;
+  if(cell.dataset.value!==key) {
+    cell.dataset.value=key;
+    bar.hidden=ratio==null;
+    bar.value=Math.min(1,ratio ?? 0);
+    const pct=ratio==null ? "—" : ratio===0 ? "0%" : ratio<.001 ? "<0.1%" :
+      ratio<1 && ratio>.999 ? ">99.9%" : fmt(100*ratio,1)+"%";
+    value.textContent=pct+(p.usage==null && ratio!=null ? " "+p.space : "");
+    cell.title=ratio==null ? "Unavailable" : pct+(p.usage==null ?
+      " of total "+p.space+" · warnings off" : " of "+amount(p.warn)+" warning level");
+    bar.setAttribute("aria-valuetext",cell.title);
+  }
+  const status=row.cells[6];
+  if(status.textContent!==p.status) {
+    status.textContent=p.status;
+    status.title=p.hint;
+  }
+}
+
 function showPools(data) {
   const pools=data?.pools || [], stats=data?.stats || {};
   const alerts=pools.filter(p=>p.alert).length;
   visible("poolBadge",!!data?.online && alerts>0);
   text("poolBadge",alerts);
   if($("memoryPanel").hidden) return;
-  const xdr=memory("poolXdr",stats.xdr_total-stats.xdr_free,stats.xdr_total);
-  const rsx=memory("poolRsx",stats.rsx_used,stats.rsx_total);
-  text("poolXdrFree",xdr ? amount(stats.xdr_free)+" free" : null);
-  text("poolRsxFree",rsx ? amount(stats.rsx_total-stats.rsx_used)+" free" : null);
+  poolTotal("poolXdr",stats.xdr_total-stats.xdr_free,stats.xdr_total);
+  poolTotal("poolRsx",stats.rsx_used,stats.rsx_total);
   visible("poolTable",pools.length>0);
   visible("poolNote",pools.length>0);
   visible("poolEmpty",!pools.length);
@@ -139,43 +252,26 @@ function showPools(data) {
     $("poolRows").replaceChildren();
     return;
   }
+  const ordered=pools.map(describePool).sort(comparePools);
+  const high=ordered.filter(p=>p.severity===3).length;
+  const near=ordered.filter(p=>p.severity===2).length;
+  const watch=ordered.filter(p=>p.severity===1).length;
   const status=!data.online ? "Last sample · offline" :
-    alerts ? alerts+(alerts===1 ? " warning" : " warnings") : "No warnings";
+    [alerts ? alerts+(alerts===1 ? " warning" : " warnings") : "",
+     high ? high+" high" : "",near ? near+" near limit" : "",
+     watch ? watch+" on watch" : ""].filter(Boolean).join(" · ") || "No warnings";
   if($("poolStatus").textContent!==status) text("poolStatus",status);
-  $("poolStatus").classList.toggle("warn",!!alerts && data.online);
+  $("poolStatus").dataset.tone=!data.online ? "off" : alerts || high ? "high" : near ? "near" : watch ? "watch" : "ok";
 
-  // Reuse rows so a reading stays selectable as new samples arrive.
-  const body=$("poolRows"), headings=$("poolTable").tHead.rows[0].cells;
-  const ordered=pools.filter(p=>p.space==="XDR").concat(pools.filter(p=>p.space==="RSX"));
-  while(body.rows.length>ordered.length) body.deleteRow(-1);
+  // Preserve row identity across samples and move only rows that changed rank.
+  const body=$("poolRows");
+  const rowsById=new Map(Array.from(body.rows,row=>[row.dataset.pool,row]));
   ordered.forEach((p,i)=>{
-    const row=body.rows[i] || body.insertRow();
-    if(row.dataset.pool!==p.id) {
-      row.dataset.pool=p.id;
-      const name=document.createElement("th"), label=document.createElement("div");
-      const tag=document.createElement("span"), detail=document.createElement("small");
-      name.scope="row";
-      name.title="pool_limits.json key · "+p.id;
-      tag.textContent=p.space;
-      detail.textContent=p.detail || "";
-      label.append(tag,p.label);
-      name.append(label,detail);
-      row.replaceChildren(name);
-      for(let col=1;col<headings.length;col++) row.insertCell().dataset.label=headings[col].textContent;
-    }
-    row.classList.toggle("warn",p.alert);
-    row.classList.toggle("video",p.space==="RSX");
-    [p.bytes,p.peak,p.delta,p.warn].forEach((n,j)=>{
-      const cell=row.cells[j+1];
-      const key=n==null ? "" : String(n);
-      if(cell.dataset.bytes===key) return;
-      cell.dataset.bytes=key;
-      cell.textContent=amount(n,j===2);
-      cell.title=n==null ? "" : fmt(n)+" bytes";
-    });
-    const state=p.alert ? "Warning" : p.warn==null ? "—" : p.bytes>=p.warn ? "High" : "OK";
-    if(row.cells[5].textContent!==state) row.cells[5].textContent=state;
+    const row=rowsById.get(p.id) || makePoolRow(p);
+    updatePoolRow(row,p,stats);
+    if(body.rows[i]!==row) body.insertBefore(row,body.rows[i] || null);
   });
+  while(body.rows.length>ordered.length) body.deleteRow(-1);
 }
 
 function show(data) {

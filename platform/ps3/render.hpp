@@ -70,6 +70,7 @@ struct Context {
     int alignment=4;
     bool smoothLines=false;
     std::unordered_map<unsigned,Program> programs;
+    Program* bound=nullptr; // stable across rehash, cleared before erasing
     std::unordered_map<unsigned,Texture> textures;
     uint64_t bufferVersion=0;
     std::unordered_map<unsigned,Buffer> buffers;

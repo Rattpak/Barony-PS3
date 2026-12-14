@@ -66,12 +66,23 @@ void worldCorners() {
         }
     };
     // Synchronize all inputs and alternate which path runs first.
-    for(int fog:{0,1}) {
+    enum Mode { Additive, Fogged, Plain };
+    for(auto mode:{Additive,Fogged,Plain}) {
         color(p,"uCameraPos",{16,0,0,1});
         color(p,"uFogColor",{.75f,0,1,.5f});
-        color(p,"uColorAdd",{.01f,.23f,.15f,0});
-        glUniform1f(p.uniform("uFogDistance"),fog?1400:0);
+        if(mode==Plain) {
+            atlas::animations.clear();
+            color(p,"uColorAdd",{0,0,0,0});
+            for(auto& c:chunks) {
+                glDeleteVertexArrays(1,&c.vao);
+                c=Chunk{};
+            }
+            cache::builds=0;
+            for(int i=0;i<100;++i) chunks[i].build(map,i%2,i/10*4,i%10*4,4,4);
+        } else color(p,"uColorAdd",{.01f,.23f,.15f,0});
+        glUniform1f(p.uniform("uFogDistance"),mode==Fogged?1400:0);
         cache::hits=0;
+        cache::direct=0;
         std::vector<unsigned> times[3];
         unsigned reused[3]{};
         const unsigned frames=std::getenv("BENCHMARK_CORNERS")?80:10;
@@ -104,14 +115,38 @@ void worldCorners() {
             }
         }
         CHECK(reused[1]>frames*vertices/2 && reused[2]>=reused[1]);
+        CHECK((cache::direct>0)==(mode==Plain));
         CHECK(cache::bytes==vertices*2 && cache::builds==chunks.size());
-        std::fprintf(stderr,"PASS world fog=%d vertices=%u reused=%u indexed=%u bytes=%u\n",
-            fog,frames*vertices,reused[1],reused[2],cache::bytes);
+        std::fprintf(stderr,"PASS world fog=%d vertices=%u reused=%u indexed=%u bytes=%u direct=%u\n",
+            mode==Fogged,frames*vertices,reused[1],reused[2],cache::bytes,cache::direct);
         if(std::getenv("BENCHMARK_CORNERS")) {
             for(auto& t:times) std::sort(t.begin(),t.end());
             std::fprintf(stderr,"World median us baseline=%u hash=%u indexed=%u\n",
                          times[0][frames/2],times[1][frames/2],times[2][frames/2]);
         }
+    }
+    CHECK(atlas::animations.add(1,cells,9));
+    // Rebind UVs on a single plan, changing from static to animated and
+    // back. Compare all vertices and biases against the Debug reference.
+    {
+        const auto id=mesh({32,0,32,32,32,64,32,0,32},{0,0,0,1,1,0});
+        attr(2,3,{1,.7f,.4f,.3f,.1f,.8f,1,.7f,.4f});
+        cache::enabled=cache::indexed=true;
+        for(bool animated:{false,true,false}) {
+            attr(1,2,{animated?-2.f:0.f,0,0,1,1,0});
+            cache::direct=0;
+            record::draws.clear();
+            barony::scene_check::reference=true;
+            submit(3);
+            CHECK(!cache::direct);
+            auto original=record::draws;
+            record::draws.clear();
+            barony::scene_check::reference=false;
+            submit(3);
+            CHECK(cache::direct==(animated ? 0u : 2u));
+            compare(original,record::draws);
+        }
+        glDeleteVertexArrays(1,&id);
     }
     // A duplicate position with a different color must miss even on the
     // same triangle. Sample an offscreen target to exercise the flipped V,
@@ -171,6 +206,24 @@ void worldCorners() {
     attr(1,2,uv);
     verify();
     CHECK(cache::builds==builds+3);
+    // The grid cache must expire on each draw, even when the plan and
+    // VAO stay the same. Verify changed factors, nonmatching texture
+    // dimensions, colliding grid keys, edge and fractional coordinates.
+    color(p,"uLightFactor",{.75f,.24f,1.2f,.8f});
+    color(p,"uLightColor",{.13f,0,.33f,.2f});
+    verify();
+    const float scaled[]{49,41};
+    glUniform2fv(p.uniform("uMapDims"),1,scaled);
+    verify();
+    glUniform2fv(p.uniform("uMapDims"),1,dims);
+    for(unsigned i=0;i<397;++i) {
+        constexpr float points[]={1,33,0,40,.5f,128};
+        xyz[3*i]=32*points[i%6];
+        xyz[3*i+1]=float(i);
+    }
+    attr(0,3,xyz);
+    verify();
+    CHECK(cache::builds==builds+4);
     glDeleteVertexArrays(1,&vao);
     CHECK(cache::bytes==used);
     {

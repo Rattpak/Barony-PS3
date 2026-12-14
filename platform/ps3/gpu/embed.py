@@ -14,13 +14,16 @@ def program(directory, name, stage, insns, texcoords):
         raise ValueError(f"invalid {name} instruction count or extent")
     if stage == "v":
         expected = (0x309, 0xc005) if name == "lit" else (0x109, 0x4005)
-        if name == "mesh":
+        if name in ("mesh", "mesh_identity", "mesh_direct"):
             expected = (0x9, 0xc005)
             # Each instruction uses one c[] row in the unrelocated ARB program.
             rows = [struct.unpack_from(">I",code,i+4)[0] >> 12 & 0x3ff
                     for i in range(offset,len(code),16)]
-            if rows != [0,1,2,3,4,5,6,7,8,9,9,10,11,12]:
-                raise ValueError("mesh constant register layout mismatch")
+            layout = {"mesh": [0,1,2,3,4,5,6,7,8,9,9,10,11,12],
+                      "mesh_identity": [0,1,2,3,7,8,9,10,11,12],
+                      "mesh_direct": [0,1,2,3,7,8,9,11]}[name]
+            if rows != layout:
+                raise ValueError(f"{name} constant register layout mismatch")
         if struct.unpack_from(">II", code, 24) != expected:
             raise ValueError(f"expected position, color and texture coordinates in {name}")
     elif struct.unpack_from(">H", code, 28)[0] != texcoords:
@@ -33,6 +36,8 @@ if __name__ == "__main__":
     directory = Path(sys.argv[1])
     code = (program(directory, "clip", "v", 3, 1)
             + program(directory, "mesh", "v", 14, 3)
+            + program(directory, "mesh_identity", "v", 10, 3)
+            + program(directory, "mesh_direct", "v", 8, 3)
             + program(directory, "lit", "v", 4, 3)
             + program(directory, "compose", "f", 3, 3)
             + program(directory, "solid", "f", 1, 0)

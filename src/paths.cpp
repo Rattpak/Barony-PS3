@@ -474,27 +474,26 @@ list_t* generatePath(int x1, int y1, int x2, int y2, Entity* my, Entity* target,
 	bool playerCheckAchievement = (my && my->behavior == &actPlayer
 		&& target && (target->behavior == &actBomb || target->behavior == &actPlayerLimb || target->behavior == &actItem || target->behavior == &actSwitch));
 
-	int* pathMap = (int*) calloc(map.width * map.height, sizeof(int));
-	int pathMapType = GateGraph::GATE_GRAPH_GROUNDED;
+	const size_t pathTiles = size_t(map.width) * map.height;
+#ifdef BARONY_PS3
+	// Zone and gate checks only read the floor. Delay the private obstacle
+	// map until the search passes both, especially for blocked followers.
+	int* pathMap = nullptr;
+#else
+	int* pathMap = (int*) calloc(pathTiles, sizeof(int));
+#endif
 	bool waterWalking = my && my->isWaterWalking();
 	bool lavaWalking = my && my->isLavaWalking();
+	const bool flying = levitating || playerCheckPathToExit || waterWalking || lavaWalking;
+	const int pathMapType = flying ? GateGraph::GATE_GRAPH_FLYING : GateGraph::GATE_GRAPH_GROUNDED;
+	const int* zones = flying ? pathMapFlying : pathMapGrounded;
 	if ( !loading )
 	{
-		if ( levitating || playerCheckPathToExit || waterWalking || lavaWalking )
-		{
-			memcpy(pathMap, pathMapFlying, map.width * map.height * sizeof(int));
-			pathMapType = GateGraph::GATE_GRAPH_FLYING;
-		}
-		else
-		{
-			memcpy(pathMap, pathMapGrounded, map.width * map.height * sizeof(int));
-		}
-	}
-
-	int myPathMap = pathMap[y1 + x1 * map.height];
-	if ( !loading )
-	{
-		if ( !myPathMap || myPathMap != pathMap[y2 + x2 * map.height] || !pathMap[y2 + x2 * map.height] || (x1 == x2 && y1 == y2) )
+#ifndef BARONY_PS3
+		memcpy(pathMap, zones, pathTiles * sizeof(int));
+#endif
+		const int myPathMap = zones[y1 + x1 * map.height];
+		if ( !myPathMap || myPathMap != zones[y2 + x2 * map.height] || (x1 == x2 && y1 == y2) )
 		{
 			free(pathMap);
 			if ( *cvar_pathing_debug )
@@ -540,6 +539,17 @@ list_t* generatePath(int x1, int y1, int x2, int y2, Entity* my, Entity* target,
 		}
 	}
 
+#ifdef BARONY_PS3
+	// During generation there are no zones yet. Preserve the empty grid
+	// there. In play every byte gets overwritten, so skip zero-filling it.
+	pathMap = static_cast<int*>(loading ? calloc(pathTiles, sizeof(int)) : malloc(pathTiles * sizeof(int)));
+	if ( !pathMap )
+	{
+		lastGeneratePathTries = 0;
+		return nullptr;
+	}
+	if ( !loading ) { memcpy(pathMap, zones, pathTiles * sizeof(int)); }
+#endif
 	// for boulders falling and checking if a player can reach the ladder.
 	// if we're not levitating, we use the flying path map (for water/lava) and here we remove the empty air tiles from the pathMap.
 	if ( playerCheckPathToExit && !levitating )

@@ -23,6 +23,7 @@ namespace barony::gpu {
 namespace {
 using detail::Display;
 using detail::FlipState;
+using MeshPath=mesh::detail::Path;
 
 // The stream is append-only until a backend fence. Split long draws on
 // triangle boundaries and wait before reusing even one byte of the stream.
@@ -69,8 +70,8 @@ struct Device {
     Fragment solid, modulate, compose;
     Fragment sceneSolid, sceneModulate, sceneCompose;
     gcmTexture tone;
-    const rsxVertexProgram *meshProgram;
-    void *meshCode;
+    const rsxVertexProgram *meshProgram, *identityProgram, *directProgram;
+    void *meshCode, *identityCode, *directCode;
     mesh::Vertex *meshStream;
     mesh::detail::Cache meshCache;
     mesh::Stats meshStats;
@@ -79,9 +80,12 @@ struct Device {
 #ifndef NDEBUG
     uint64_t indexedVertices,flatVertices;
     uint64_t modelInputs,skippedInputs,extraSpans;
+    uint64_t identityInputs,directInputs;
     unsigned rejectedModels;
 #endif
     bool usingMesh;
+    MeshPath meshPath;
+    bool fastMesh=BARONY_PS3_FAST_MESH;
     Stats counters;
 };
 Device device{};
@@ -293,11 +297,15 @@ void bindMeshBase(uint32_t offset)
     device.meshBase=offset;
 }
 
-void selectProgram(bool bias, bool model=false)
+void selectProgram(bool bias, bool model=false, MeshPath path=MeshPath::Standard)
 {
     auto *ctx = display.context;
     if (model) {
-        rsxLoadVertexProgram(ctx, device.meshProgram, device.meshCode);
+        if (path==MeshPath::Direct) rsxLoadVertexProgram(ctx,device.directProgram,device.directCode);
+        else if (path==MeshPath::Identity) rsxLoadVertexProgram(ctx,device.identityProgram,device.identityCode);
+        else rsxLoadVertexProgram(ctx,device.meshProgram,device.meshCode);
+        device.meshPath=path;
+        if (device.usingMesh) return; // all mesh programs read the same attributes
         bindMeshBase(device.meshOffset);
         rsxBindVertexArrayAttrib(ctx, 8, 0, 0, 0, 0, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
         rsxBindVertexArrayAttrib(ctx, 9, 0, 0, 0, 0, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
@@ -339,10 +347,11 @@ bool reserveState(unsigned words, const State &state, bool scene)
 }
 
 void bindState(const State &state, const detail::Layout &layout, const Texture *texture, bool bias,
-               bool scene, bool model=false)
+               bool scene, bool model=false, MeshPath path=MeshPath::Standard)
 {
     auto *ctx = display.context;
-    if (device.usingMesh != model || (!model && device.usingBias != bias)) selectProgram(bias,model);
+    if (device.usingMesh != model || (model ? device.meshPath != path : device.usingBias != bias))
+        selectProgram(bias,model,path);
     const Rect &v = layout.bounds, &s = layout.clip;
     using Changes=detail::CommandState;
     const unsigned mask=device.commands.changes(state,s,bias,scene,model,device.dirtyTextures);
@@ -499,6 +508,7 @@ bool init()
     detail::samplerState.enabled = enabled("/app_home/sampler-state.txt");
     useArena = enabled("/app_home/fifo-arena.txt");
     mesh::detail::useIndices = enabled("/app_home/indexed-models.txt",mesh::detail::indexedDefault);
+    device.fastMesh = enabled("/app_home/fast-mesh.txt",device.fastMesh);
     std::printf("BNY_INDEX active=%u\n",unsigned(mesh::detail::useIndices));
     std::printf("BNY_FLIP overlap=%u\n", unsigned(detail::flipState.enabled));
     const unsigned capacity = unsigned(display.context->end - display.queueStart);
@@ -535,6 +545,12 @@ bool init()
     device.meshProgram = reinterpret_cast<const rsxVertexProgram *>(meshProgram);
     rsxVertexProgramGetUCode(device.meshProgram, &device.meshCode, &bytes);
     if (!device.meshCode || !bytes) return fail("mesh_program");
+    device.identityProgram = reinterpret_cast<const rsxVertexProgram *>(mesh_identityProgram);
+    rsxVertexProgramGetUCode(device.identityProgram, &device.identityCode, &bytes);
+    if (!device.identityCode || !bytes) return fail("mesh_identity_program");
+    device.directProgram = reinterpret_cast<const rsxVertexProgram *>(mesh_directProgram);
+    rsxVertexProgramGetUCode(device.directProgram, &device.directCode, &bytes);
+    if (!device.directCode || !bytes) return fail("mesh_direct_program");
     device.lit = reinterpret_cast<const rsxVertexProgram *>(litProgram);
     rsxVertexProgramGetUCode(device.lit, &device.litCode, &bytes);
     if (!device.litCode || !bytes || !loadFragment(device.solid, solidProgram) ||
@@ -814,6 +830,22 @@ bool drawScene(const State &state, const Vertex *vertices, size_t count, const B
     return drawBatch(state,vertices,count,bias,true);
 }
 
+bool primeDepth(const State& state,const Vertex* vertices,size_t count)
+{
+    if (!device.ready || !reserve(8)) return false;
+    // The normal draw must win LESS even on a previously empty pixel.
+    // Push the auxiliary depth toward the far plane without changing
+    // XY, clipping or the depth used by the regular color pass.
+    auto depth=state;
+    depth.nearDepth=.125f;
+    depth.texture=0;
+    rsxSetColorMask(display.context,0);
+    const bool ok=drawBatch(depth,vertices,count,nullptr,false);
+    if (!reserve(8)) return false;
+    rsxSetColorMask(display.context,GCM_COLOR_MASK_R|GCM_COLOR_MASK_G|GCM_COLOR_MASK_B|GCM_COLOR_MASK_A);
+    return ok;
+}
+
 mesh::Stats mesh::stats() { return device.meshStats; }
 
 mesh::Result mesh::draw(const State &state, const Source &source, const Transform &transform, bool scene)
@@ -864,8 +896,12 @@ mesh::Result mesh::draw(const State &state, const Source &source, const Transfor
         rsxInvalidateVertexCache(ctx);
     }
     if (!reserveState(512, state, scene)) return Result::Failed;
-    bindState(state,layout,texture,texture!=nullptr,scene,true);
-    rsxLoadVertexProgramParameterBlock(ctx,0,13,&transform.rows[0][0]);
+    const auto path=detail::selectPath(device.fastMesh,texture!=nullptr,source,transform);
+    bindState(state,layout,texture,texture!=nullptr,scene,true,path);
+    if (path!=MeshPath::Standard) {
+        rsxLoadVertexProgramParameterBlock(ctx,0,4,&transform.rows[0][0]);
+        rsxLoadVertexProgramParameterBlock(ctx,7,path==MeshPath::Direct?5:6,&transform.rows[7][0]);
+    } else rsxLoadVertexProgramParameterBlock(ctx,0,13,&transform.rows[0][0]);
     const auto& entry=cache.find(source);
     const auto* visible=source.visible;
     if (visible && (!state.cullBack || !visible->valid(source.count))) visible=nullptr;
@@ -890,6 +926,8 @@ mesh::Result mesh::draw(const State &state, const Source &source, const Transfor
         const unsigned chunk=remaining<streamSize ? remaining : streamSize;
 #ifndef NDEBUG
         (entry.indexed ? device.indexedVertices : device.flatVertices)+=chunk;
+        if (path!=MeshPath::Standard) device.identityInputs+=chunk;
+        if (path==MeshPath::Direct) device.directInputs+=chunk;
 #endif
         device.touched = true;
         // At most 8 base words, 10 aligned index words and 192 batch words.
@@ -1131,6 +1169,10 @@ void shutdown()
 #ifndef NDEBUG
     device.deferred.discard();
     if (device.ready && device.modelInputs) {
+        std::printf("BNY_MESH fast=%u identity=%llu submitted=%llu direct=%llu\n",
+                    unsigned(device.fastMesh),static_cast<unsigned long long>(device.identityInputs),
+                    static_cast<unsigned long long>(device.modelInputs-device.skippedInputs),
+                    static_cast<unsigned long long>(device.directInputs));
         std::printf("BNY_FACES skipped=%llu inputs=%llu extra=%llu\n",
                     static_cast<unsigned long long>(device.skippedInputs),
                     static_cast<unsigned long long>(device.modelInputs),

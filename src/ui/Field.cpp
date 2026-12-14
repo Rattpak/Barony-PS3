@@ -2,6 +2,9 @@
 
 #include "../main.hpp"
 #include "../draw.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/ui/input_pass.hpp"
+#endif
 #include "../player.hpp"
 #include "Frame.hpp"
 #include "Field.hpp"
@@ -517,8 +520,17 @@ Field::result_t Field::process(SDL_Rect _size, SDL_Rect _actualSize, const bool 
 	result_t result;
 	result.tooltip = nullptr;
 	result.highlighted = false;
-	result.highlightTime = SDL_GetTicks();
 	result.entered = false;
+#ifdef BARONY_PS3
+	// Keep callbacks, cache rebuilds and selection handling above this
+	// shortcut. A read-only label cannot gain focus without a cursor.
+	if (barony::ui::InputPass::time && !intro && !gamePaused && !activated && !editable && !highlighted &&
+		(disabled || !usable || (owner >= 0 && owner < MAXPLAYERS && !inputs.getVirtualMouse(owner)->draw_cursor))) {
+		result.highlightTime = highlightTime = barony::ui::InputPass::time;
+		return result;
+	}
+#endif
+	result.highlightTime = SDL_GetTicks();
 	if (activated) {
 	    if (!editable || inputstr != text) {
 			deactivate();

@@ -2,6 +2,8 @@
 
 An unofficial native PS3 port of [Barony v5.0.2](https://github.com/TurningWheel/Barony/tree/962a5ce36d10207beef7d8673876e0cebf8e76e4). The game runs on the Cell PPU and renders on the RSX using PS3DEV and PSL1GHT.
 
+[Join the Discord server](https://discord.gg/EzxXaqk3G) to discuss the port and share your PS3 test results.
+
 **Source only.** You need your own compatible copy of Barony for the maps, models, textures, music and other game data. This repository includes a data preparation utility. It contains no commercial game files, Sony SDK, signed executable or installable package.
 
 [Build the port](docs/BUILD.md) · [Prepare your data](docs/PLAY.md) · [Controls](docs/PLAY.md#dualshock-3-controls) · [Developer console](tools/ps3/devtool) · [Changelog](CHANGELOG.md) · [Licenses](licenses/README.md)
@@ -13,7 +15,7 @@ These observations come from development builds on a physical PS3 running DEX fi
 | Area | Evidence and limits |
 | --- | --- |
 | Single player | Scripted play covered character creation, inventory, combat and eleven successive regular level exits. The Gnomish Mines were tested separately. |
-| Graphics | A scripted two-floor run at 1080p averaged 58.4 fps during movement, excluding loads and test captures. A 1.10 replay with three allies and ten rats averaged 33.3 fps during combat. |
+| Graphics | A 1.12 test at 1080p averaged 53.8 fps across 21 views in the Labyrinth. Two east hall views averaged 30 fps. A separate 1.10 replay with three allies and ten rats averaged 33.3 fps during combat. |
 | Audio | Stereo output with streamed music and effects. A listener confirmed clear music and menu sounds on the console. |
 | Saves | Tested a cold reload, death, deletion of both save copies, score recording and restart. The death camera keeps moving while the save updates. Some profile operations still pause play. |
 | Controllers | DualShock 3 input uses Barony's controller bindings. Two virtual controllers exercised split screen. Extended play with two physical pads needs testing. |

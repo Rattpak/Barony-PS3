@@ -269,13 +269,40 @@ int meshCheck(Rect viewport) {
     CHECK(pixel(32,32,32,64,255));
     CHECK(pixel(80,32,74,74,198));
     CHECK(pixel(112,96,74,139,109));
+    // Compare the direct textured path to the standard shader on the
+    // same cached mesh. Switch through a nonzero ambient draw first.
+    auto direct=m;
+    direct.rows[4][2]=direct.rows[6][0]=direct.rows[10][2]=0;
+    direct.rows[4][0]=direct.rows[6][2]=1;
+    direct.rows[11][2]=.25f;
+    CHECK(mesh::draw(pass,src,direct,true)==mesh::Result::Drawn);
+    static uint8_t reference[sizeof pixels];
+    CHECK(readPixels(viewport,reference,side*4));
+    src.unitAlpha=true;
+    auto ambient=direct;
+    ambient.rows[10][0]=.5f;
+    CHECK(mesh::draw(pass,src,ambient,true)==mesh::Result::Drawn);
+    CHECK(mesh::draw(pass,src,direct,true)==mesh::Result::Drawn && packed==1);
+    CHECK(readPixels(viewport,pixels[0][0],side*4));
+    CHECK(!std::memcmp(reference,pixels,sizeof pixels));
+    src.unitAlpha=false;
     release(pass.texture);
     pass.texture=0;
     ++src.revision;
     CHECK(mesh::draw(pass,src,m,false)==mesh::Result::Drawn && packed==2);
-    CHECK(mesh::stats().hits==1 && mesh::stats().misses==2 && mesh::stats().uploaded==384);
+    CHECK(mesh::stats().hits==4 && mesh::stats().misses==2 && mesh::stats().uploaded==384);
     CHECK(readPixels(viewport,pixels[0][0],side*4));
     CHECK(pixel(96,32,0,64,255));
+    // Alternate untextured vertex programs on an unchanged cache entry.
+    src.unitAlpha=true;
+    auto identity=m;
+    identity.rows[4][2]=identity.rows[6][0]=0;
+    identity.rows[4][0]=identity.rows[6][2]=1;
+    identity.rows[0][3]=-1;
+    CHECK(mesh::draw(pass,src,identity,false)==mesh::Result::Drawn && packed==2);
+    CHECK(mesh::draw(pass,src,m,false)==mesh::Result::Drawn && packed==2);
+    CHECK(readPixels(viewport,pixels[0][0],side*4));
+    CHECK(pixel(32,32,255,64,0) && pixel(96,32,0,64,255));
     if (mesh::detail::useIndices) {
         mesh::Source faces{38,1,mesh::detail::elements+6,quad,packFaces};
         CHECK(clear({},0xff07111b,true,true));

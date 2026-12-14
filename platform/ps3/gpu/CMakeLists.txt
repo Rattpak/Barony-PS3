@@ -4,11 +4,14 @@ set(src "${CMAKE_CURRENT_SOURCE_DIR}")
 set(gen "${CMAKE_CURRENT_BINARY_DIR}")
 add_custom_command(
     OUTPUT "${gen}/barony_programs.h"
-    BYPRODUCTS "${gen}/clip.vpo" "${gen}/mesh.vpo" "${gen}/solid.fpo" "${gen}/modulate.fpo"
+    BYPRODUCTS "${gen}/clip.vpo" "${gen}/mesh.vpo" "${gen}/mesh_identity.vpo" "${gen}/mesh_direct.vpo"
+               "${gen}/solid.fpo" "${gen}/modulate.fpo"
                "${gen}/lit.vpo" "${gen}/compose.fpo"
                "${gen}/scene_solid.fpo" "${gen}/scene_modulate.fpo" "${gen}/scene_compose.fpo"
     COMMAND "${BARONY_CGCOMP}" -a -v "${src}/clip.vp" "${gen}/clip.vpo"
     COMMAND "${BARONY_CGCOMP}" -a -v "${src}/mesh.vp" "${gen}/mesh.vpo"
+    COMMAND "${BARONY_CGCOMP}" -a -v "${src}/mesh_identity.vp" "${gen}/mesh_identity.vpo"
+    COMMAND "${BARONY_CGCOMP}" -a -v "${src}/mesh_direct.vp" "${gen}/mesh_direct.vpo"
     COMMAND "${BARONY_CGCOMP}" -a -f "${src}/solid.fp" "${gen}/solid.fpo"
     COMMAND "${BARONY_CGCOMP}" -a -f "${src}/modulate.fp" "${gen}/modulate.fpo"
     COMMAND "${BARONY_CGCOMP}" -a -v "${src}/lit.vp" "${gen}/lit.vpo"
@@ -17,7 +20,7 @@ add_custom_command(
     COMMAND "${BARONY_CGCOMP}" -a -f "${src}/scene_modulate.fp" "${gen}/scene_modulate.fpo"
     COMMAND "${BARONY_CGCOMP}" -a -f "${src}/scene_compose.fp" "${gen}/scene_compose.fpo"
     COMMAND "${BARONY_PYTHON}" "${src}/embed.py" "${gen}"
-    DEPENDS clip.vp mesh.vp solid.fp "modulate.fp" lit.vp compose.fp embed.py
+    DEPENDS clip.vp mesh.vp mesh_identity.vp mesh_direct.vp solid.fp "modulate.fp" lit.vp compose.fp embed.py
             scene_solid.fp scene_modulate.fp scene_compose.fp
     VERBATIM)
 add_library(barony_gpu STATIC gpu.cpp "${gen}/barony_programs.h")

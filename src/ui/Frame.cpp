@@ -13,6 +13,8 @@
 #include "Text.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/gui_targets.hpp"
+#include "platform/ps3/metrics/hud.hpp"
+#include "platform/ps3/ui/input_pass.hpp"
 #endif
 #if defined(BARONY_PS3) || defined(BARONY_HOST_SCENARIO)
 #include "platform/ps3/pad/keyboard_ui.hpp"
@@ -384,6 +386,10 @@ void Frame::postdraw() {
 #endif
 
 void Frame::draw() const {
+#ifdef BARONY_HUD_TRACE
+	auto& trace = barony::metrics::hud;
+	if (this == gui) trace.split(trace.setup, trace.start);
+#endif
 	auto _actualSize = allowScrolling ? actualSize : SDL_Rect{0, 0, size.w, size.h};
 	std::vector<const Widget*> selectedWidgets;
 	std::vector<const Widget*> searchParents;
@@ -412,6 +418,9 @@ void Frame::draw() const {
 	Frame::drawPost(size, _actualSize, selectedWidgets, searchParents);
 #if defined(BARONY_PS3) || defined(BARONY_HOST_SCENARIO)
 	if (this == gui) barony::pad::typing::draw();
+#endif
+#ifdef BARONY_HUD_TRACE
+	if (this == gui) trace.finish();
 #endif
 }
 
@@ -512,6 +521,9 @@ void frameDrawBlitSurface(const Frame* frame, SDL_Rect _size, SDL_Surface* surf,
 void Frame::draw(SDL_Rect _size, SDL_Rect _actualSize, const std::vector<const Widget*>& selectedWidgets) const {
 	if (disabled || invisible)
 		return;
+#ifdef BARONY_HUD_TRACE
+	if (barony::metrics::hud.sampling) ++barony::metrics::hud.drawn;
+#endif
 
 #ifdef BARONY_PS3
 	if (hollow && !drawCallback && !scrollbars && !bBlitChildrenToTexture && !bBlitDirty &&
@@ -933,6 +945,9 @@ void Frame::draw(SDL_Rect _size, SDL_Rect _actualSize, const std::vector<const W
 
 	// draw subframes
 	for ( auto frame : frames ) {
+#ifdef BARONY_PS3
+		if (frame->disabled || frame->invisible) continue;
+#endif
 		frame->draw(_size, scroll, selectedWidgets);
 	}
 
@@ -1035,8 +1050,15 @@ void Frame::draw(SDL_Rect _size, SDL_Rect _actualSize, const std::vector<const W
 }
 
 Frame::result_t Frame::process() {
+#ifdef BARONY_HUD_TRACE
+	auto& trace = barony::metrics::hud;
+	if (this == gui) trace.begin(!intro && !gamePaused && !loading);
+#endif
 #if defined(BARONY_PS3) || defined(BARONY_HOST_SCENARIO)
 	if (this == gui) barony::pad::typing::poll();
+#endif
+#ifdef BARONY_PS3
+	barony::ui::InputPass inputPass(this == gui && !intro && !gamePaused ? SDL_GetTicks() : 0);
 #endif
 	result_t result = process(size, allowScrolling ? actualSize : SDL_Rect{0, 0, size.w, size.h}, true);
 
@@ -1046,16 +1068,35 @@ Frame::result_t Frame::process() {
 			tooltip = result.tooltip;
 		}
 	}
+#ifdef BARONY_HUD_TRACE
+	if (this == gui) trace.split(trace.process, trace.start);
+#endif
 	postprocess();
+#ifdef BARONY_HUD_TRACE
+	if (this == gui) trace.split(trace.post, trace.start);
+#endif
 
 	return result;
 }
 
 Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable) {
+#ifdef BARONY_HUD_TRACE
+	auto& trace = barony::metrics::hud;
+	if (trace.sampling) {
+		++trace.processed;
+		trace.hidden += invisible;
+		trace.fields += fields.size();
+	}
+#endif
 	result_t result;
 	result.removed = toBeDeleted;
 	result.usable = usable;
+#ifdef BARONY_PS3
+	// A tooltip replaces this default with its own highlight timestamp.
+	result.highlightTime = barony::ui::InputPass::time ? barony::ui::InputPass::time : SDL_GetTicks();
+#else
 	result.highlightTime = SDL_GetTicks();
+#endif
 	result.tooltip = nullptr;
 
 	if (disabled) {
@@ -1128,12 +1169,21 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 	// Only a drag already in progress uses current (rather than press) coordinates.
 	Sint32 mousex = draggingHSlider ? (inputs.getMouse(mouseowner, Inputs::X) / (float)xres) * (float)Frame::virtualScreenX : 0;
 	Sint32 mousey = draggingVSlider ? (inputs.getMouse(mouseowner, Inputs::Y) / (float)yres) * (float)Frame::virtualScreenY : 0;
+	// The in-game HUD has no cursor. Avoid two virtual mouse queries and
+	// coordinate conversions per frame widget while retaining active drags.
+	Sint32 omousex = 0, omousey = 0;
+	auto readPress = [&]() {
+		omousex = (inputs.getMouse(mouseowner, Inputs::OX) / (float)xres) * (float)Frame::virtualScreenX;
+		omousey = (inputs.getMouse(mouseowner, Inputs::OY) / (float)yres) * (float)Frame::virtualScreenY;
+	};
+	const bool havePress = draggingHSlider || draggingVSlider || isMouseActive(owner);
+	if (havePress) readPress();
 #else
 	Sint32 mousex = (inputs.getMouse(mouseowner, Inputs::X) / (float)xres) * (float)Frame::virtualScreenX;
 	Sint32 mousey = (inputs.getMouse(mouseowner, Inputs::Y) / (float)yres) * (float)Frame::virtualScreenY;
-#endif
 	Sint32 omousex = (inputs.getMouse(mouseowner, Inputs::OX) / (float)xres) * (float)Frame::virtualScreenX;
 	Sint32 omousey = (inputs.getMouse(mouseowner, Inputs::OY) / (float)yres) * (float)Frame::virtualScreenY;
+#endif
 	//Sint32 mousexrel = (inputs.getMouse(mouseowner, Inputs::XREL) / (float)xres) * (float)Frame::virtualScreenX;
 	//Sint32 mouseyrel = (inputs.getMouse(mouseowner, Inputs::YREL) / (float)yres) * (float)Frame::virtualScreenY;
 #endif
@@ -1391,6 +1441,21 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 	}
 
 	const bool mouseActive = isMouseActive(owner);
+
+#if defined(BARONY_PS3) && !defined(EDITOR) && !defined(NINTENDO)
+	// A child callback can make the cursor visible during processing.
+	if (mouseActive && !havePress) readPress();
+	if ((hollow || !mouseActive) && !allowScrolling && !scrollbars && !scrollVelocityX && !scrollVelocityY &&
+		!scrollAccelerationX && !scrollAccelerationY && list.empty() && fields.empty() &&
+		buttons.empty() && sliders.empty() && !destWidget) {
+#ifdef BARONY_HUD_TRACE
+		if (trace.sampling) ++trace.passive;
+#endif
+		if (toBeDeleted) result.removed = true;
+		else ++this->ticks;
+		return result;
+	}
+#endif
 
 #ifndef EDITOR
 	static ConsoleVariable<float> cvar_scrollFriction("/scroll_friction", 10.0);
@@ -1768,7 +1833,11 @@ Frame::result_t Frame::process(SDL_Rect _size, SDL_Rect _actualSize, bool usable
 void Frame::processField(const SDL_Rect& _size, Field& field, Widget*& destWidget, result_t& result) {
 	Input& input = Input::inputs[owner];
 
+#ifdef BARONY_PS3
+	const bool mouseActive = (field.isEditable() || field.getTickCallback()) && isMouseActive(owner);
+#else
 	const bool mouseActive = isMouseActive(owner);
+#endif
 
 	// widget capture input
 	if (field.isActivated()) {
@@ -1781,7 +1850,7 @@ void Frame::processField(const SDL_Rect& _size, Field& field, Widget*& destWidge
         }
 #endif
 	}
-	else if (!destWidget) {
+	else if (!destWidget && field.isSelected()) {
 		destWidget = field.handleInput();
 	}
 
@@ -2622,14 +2691,21 @@ void Frame::drawImage(const image_t* image, const SDL_Rect& _size, const SDL_Rec
 		} else {
 			const int w = image->section.w ? image->section.w : (actualImage->getWidth() - image->section.x);
 			const int h = image->section.h ? image->section.h : (actualImage->getHeight() - image->section.y);
-			src.x = std::max((float)image->section.x, image->section.x + (_size.x - pos.x) * (w / (float)image->pos.w));
-			src.y = std::max((float)image->section.y, image->section.y + (_size.y - pos.y) * (h / (float)image->pos.h));
-			src.w = ((float)dest.w / pos.w) * w;
-			src.w = std::max(1, src.w);
-			src.h = ((float)dest.h / pos.h) * h;
-			src.h = std::max(1, src.h);
-			//src.x += image->section.x - std::min(0, _size.x - pos.x);
-			//src.y += image->section.y - std::min(0, _size.y - pos.y);
+#ifdef BARONY_PS3
+			// An entirely visible icon uses its whole source rectangle.
+			if (dest.w == pos.w && dest.h == pos.h && w > 0 && h > 0 &&
+				image->pos.w >= 0 && image->pos.h >= 0) {
+				src = {image->section.x, image->section.y, w, h};
+			} else
+#endif
+			{
+				src.x = std::max((float)image->section.x, image->section.x + (_size.x - pos.x) * (w / (float)image->pos.w));
+				src.y = std::max((float)image->section.y, image->section.y + (_size.y - pos.y) * (h / (float)image->pos.h));
+				src.w = ((float)dest.w / pos.w) * w;
+				src.w = std::max(1, src.w);
+				src.h = ((float)dest.h / pos.h) * h;
+				src.h = std::max(1, src.h);
+			}
 		}
 
 

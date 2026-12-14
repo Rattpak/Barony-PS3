@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "world_cover.hpp"
 #include <utility>
 
 namespace barony::render {
@@ -54,6 +55,7 @@ static Texture* attachment(unsigned fbo) {
     return it==ctx.colors.end()?nullptr:findTexture(it->second);
 }
 static void bindDraw(unsigned fbo) {
+    cover::world.reset();
     ctx.draw=fbo;
     auto* t=attachment(fbo);
     if((t || !fbo) && !bindTarget(t?t->device:0)) fail(GL_INVALID_OPERATION);
@@ -119,6 +121,7 @@ void glClearColor(GLfloat r,GLfloat g,GLfloat b,GLfloat a){
     ctx.clearColor=(channel(a)<<24)|(channel(r)<<16)|(channel(g)<<8)|channel(b);
 }
 void glClear(GLbitfield bits) {
+    if(bits&GL_DEPTH_BUFFER_BIT) cover::world.reset();
     if(bits&~(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT)) {fail(GL_INVALID_VALUE);return;}
     if(!clear(currentState(),ctx.clearColor,bits&GL_COLOR_BUFFER_BIT,bits&GL_DEPTH_BUFFER_BIT))
         fail(GL_INVALID_OPERATION);
@@ -212,6 +215,16 @@ void glTexImage2D(GLenum type,GLint level,GLint internal,GLsizei w,GLsizei h,GLi
     Texture* t=active();
     if(type!=GL_TEXTURE_2D||!t||level||border){fail(GL_INVALID_OPERATION);return;}
     if(w<1||h<1||w>4096||h>4096){fail(GL_INVALID_VALUE);return;}
+    if(data && internal==GL_RGBA32F && format==GL_RGBA && kind==GL_FLOAT &&
+       w==t->w && h==t->h && t->light.size()==size_t(w)*h*4) {
+        // Preserve the exact FP32 copy for world lighting. The byte
+        // texture is only needed for the first visible voxel draw.
+        const size_t size=t->light.size()*sizeof(float);
+        if(!std::memcmp(t->light.data(),data,size)) return;
+        if(t->device) { release(t->device); t->device=0; }
+        std::memcpy(t->light.data(),data,size);
+        return;
+    }
     if(t->device) release(t->device);
     const bool linear=t->linear, repeat=t->repeat;
     *t=Texture{};

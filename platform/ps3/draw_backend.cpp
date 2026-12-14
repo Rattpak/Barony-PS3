@@ -4,6 +4,7 @@
 #include "tiles/atlas.hpp"
 #include "src/engine/voxel_mesh.hpp"
 #include "world_corners.hpp"
+#include "world_cover.hpp"
 #ifdef BARONY_PS3_DEBUG_PROFILE
 #include "game.hpp"
 #include "gpu/commands.hpp"
@@ -100,7 +101,7 @@ struct PickBox {
             if(low[i]>edge || high[i]<-edge) return true;
         return false;
     }
-    bool offscreen(const Values& mvp,const Values* u) const {
+    bool offscreen(const Values& mvp,const Values* u, const State* state=nullptr,unsigned inputs=0) const {
         auto box=*this;
         box.transform(mvp);
         // The RSX DP4 may round differently. Bound the sum of absolute
@@ -112,7 +113,28 @@ struct PickBox {
             scale+=weight*std::max(std::fabs(low[col]),std::fabs(high[col]));
         }
         const float epsilon=1.e-5f*scale;
-        if(!box.outside(epsilon)) return false;
+        if(!box.outside(epsilon)) {
+            if(!state || !cover::world.size || inputs<3000 || !cover::world.eligible(*state))
+                return false;
+            const auto lowerZW=[](const Values& m,const PickBox& source) {
+                float gap=0;
+                for(unsigned col=0;col<4;++col) {
+                    const float d=m[4*col+2]-m[4*col+3];
+                    gap+=d*(d<0?source.high[col]:source.low[col]);
+                }
+                return gap;
+            };
+            if(!cover::world.obscured(box.low.data(),box.high.data(),lowerZW(mvp,*this),epsilon,0))
+                return false;
+            // The CPU fallback transforms each position in three steps.
+            // Require a second, independently rounded bound for that path.
+            box=*this;
+            box.transform(u[Model]);
+            box.transform(u[View]);
+            const float gap=lowerZW(u[Proj],box);
+            box.transform(u[Proj]);
+            return cover::world.obscured(box.low.data(),box.high.data(),gap,epsilon,inputs);
+        }
         // A fogged model or a missed allocation can take the streamed CPU
         // path. Require its differently ordered multiplies to agree as well.
         box=*this;
@@ -133,12 +155,18 @@ PickBox bounds(voxels::View model) {
     if(e.vao!=ctx.array || e.revision!=revision) {
         e.vao=ctx.array;
         e.revision=revision;
-        for(unsigned j=0;j<3;++j) e.lo[j]=e.hi[j]=model.data[0].a[j];
-        for(unsigned i=0;i<model.count;++i) {
-            const auto& q=model.data[i];
-            for(unsigned j=0;j<3;++j) {
-                e.lo[j]=std::min(e.lo[j],std::min(q.a[j],q.b[j]));
-                e.hi[j]=std::max(e.hi[j],std::max(q.a[j],q.b[j]));
+        // A cache collision or a new model used to scan every quad.
+        // Reuse the same six outermost planes as face selection.
+        const auto& g=models::faces::cached(ctx.array,revision,model);
+        if(g.start[6]==model.count) g.bounds(e.lo,e.hi);
+        else {
+            for(unsigned j=0;j<3;++j) e.lo[j]=e.hi[j]=model.data[0].a[j];
+            for(unsigned i=0;i<model.count;++i) {
+                const auto& q=model.data[i];
+                for(unsigned j=0;j<3;++j) {
+                    e.lo[j]=std::min(e.lo[j],std::min(q.a[j],q.b[j]));
+                    e.hi[j]=std::max(e.hi[j],std::max(q.a[j],q.b[j]));
+                }
             }
         }
     }
@@ -195,6 +223,42 @@ Vec lighting(const Texture* t,const Vec& world,const Values& dims){
         (1-b)*((1-a)*top[x0*4+i]+a*top[x1*4+i])+b*((1-a)*bottom[x0*4+i]+a*bottom[x1*4+i]);
     return v;
 }
+
+// A 4x4 chunk uses at most 25 X/Z corners. Its floors, walls and
+// ceilings share lighting, but not necessarily position or vertex RGB.
+// Never retain samples across draws: every lightmap and uniform is live.
+struct GridLighting {
+    const Texture* light;
+    const Values* u;
+    uint16_t key[32]{};
+    Vec samples[32];
+    GridLighting(const Texture* t,const Values* uniforms):light(t),u(uniforms) {
+        if(!light || light->light.empty() || light->w!=u[MapDims][0] || light->h!=u[MapDims][1])
+            light=nullptr;
+    }
+    const Vec* sample(unsigned ref) {
+        if(!light || !(ref&corners::grid)) return nullptr;
+        const unsigned x=ref&(corners::gridSide-1);
+        const unsigned z=(ref>>corners::gridBits)&(corners::gridSide-1);
+        if(x>=unsigned(light->w) || z>=unsigned(light->h)) return nullptr;
+        const unsigned slot=(x+5*z)&31;
+        auto& color=samples[slot];
+        if(key[slot]!=ref) {
+            // Interior grid points always land halfway between four
+            // texels. Keep the original FP32 interpolation order and
+            // preserve values brighter than the RGBA8 model lightmap.
+            const auto* top=light->light.data()+((z-1)*light->w+x-1)*4;
+            const auto* bottom=top+light->w*4;
+            for(unsigned i=0;i<4;++i) {
+                const float value=.5f*(.5f*top[i]+.5f*top[i+4])+.5f*(.5f*bottom[i]+.5f*bottom[i+4]);
+                color[i]=u[Factor][i]*(value+u[Light][i]);
+            }
+            key[slot]=uint16_t(ref);
+        }
+        return &color;
+    }
+};
+
 unsigned ditherLevel(const Program& p) {
     if(!p.dithered) return 10;
     float amount=p.u[Dither][0];
@@ -297,7 +361,7 @@ struct Batch {
         }
     }
     template<bool fixedWorld=false>
-    Vertex convert(unsigned i) const {
+    Vertex convert(unsigned i,const Vec* gridLight=nullptr) const {
         Vec pos,uv={},rgb={1,1,1,1},offset{};
         if constexpr(fixedWorld) {
             // World submission has already validated all three strides.
@@ -346,8 +410,12 @@ struct Batch {
                     rgb=mul(u[Remap],rgb);
                     rgb[3]=1;
                 }
-                auto lm=lighting(light,pos,u[MapDims]);
-                for(int j=0;j<4;++j) rgb[j]*=u[Factor][j]*(lm[j]+u[Light][j]);
+                if(fixedWorld && gridLight) {
+                    for(int j=0;j<4;++j) rgb[j]*=(*gridLight)[j];
+                } else {
+                    auto lm=lighting(light,pos,u[MapDims]);
+                    for(int j=0;j<4;++j) rgb[j]*=u[Factor][j]*(lm[j]+u[Light][j]);
+                }
                 if(compose) offset=value(u[Add]);
                 else for(int j=0;j<4;++j) rgb[j]+=u[Add][j];
                 if(u[FogDistance][0]>0) {
@@ -374,17 +442,62 @@ struct Batch {
         return {{clip[0],clip[1],clip[2],clip[3],uv[0],uv[1],rgb[0],rgb[1],rgb[2],rgb[3]},
                 {offset[0],offset[1],offset[2],offset[3]}};
     }
-    void indexedWorld(const uint16_t* refs,unsigned end) {
-        // References are relative to this flush. A corner is transformed
-        // on its first use in every batch, even if the VAO is unchanged.
-        const bool flip=texture && texture->target;
+    // The ordinary opaque dungeon path needs neither animated atlas lookups
+    // nor a second bias stream. Keep both matrix multiplies and the final
+    // Add, including its signed-zero behavior, in convert() order.
+    void plainWorld(const uint16_t* refs,unsigned end,GridLighting& grid) {
         for(unsigned base=0;base<end && ok;base+=corners::batch) {
             const unsigned n=std::min(end-base,corners::batch);
             for(unsigned j=0;j<n;++j) {
                 const unsigned i=base+j,prior=refs[i];
                 auto& v=vertices[j];
-                if(prior==j) {
-                    const auto point=convert<true>(i);
+                if(prior<j) {
+                    v=vertices[prior];
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(__PPU__)
+                    ++corners::hits;
+#endif
+                } else if(const auto* scale=grid.sample(prior)) {
+                    Vec pos, rgb;
+                    std::memcpy(pos.data(),source.pos.bytes+i*12,12);
+                    std::memcpy(rgb.data(),source.rgb.bytes+i*12,12);
+                    pos[3]=rgb[3]=1;
+                    const auto clip=mul(u[Proj],mul(u[View],pos));
+                    v.x=clip[0]; v.y=clip[1]; v.z=clip[2]; v.w=clip[3];
+                    for(unsigned k=0;k<4;++k) {
+                        rgb[k]*=(*scale)[k];
+                        rgb[k]+=u[Add][k];
+                    }
+                    v.r=rgb[0]; v.g=rgb[1]; v.b=rgb[2]; v.a=rgb[3];
+#ifdef BARONY_TEST_WORLD_CHUNKS
+                    ++corners::direct;
+#endif
+                } else {
+                    v=convert<true>(i);
+                    continue;
+                }
+                float uv[2];
+                std::memcpy(uv,source.uv.bytes+i*sizeof(uv),sizeof(uv));
+                v.u=uv[0]; v.v=uv[1];
+            }
+            count=n;
+            flush();
+        }
+    }
+    void indexedWorld(const uint16_t* refs,unsigned end) {
+        // References are relative to this flush. A corner is transformed
+        // on its first use in every batch, even if the VAO is unchanged.
+        const bool flip=texture && texture->target;
+        GridLighting grid(light,u);
+        if(!scene_check::reference && grid.light && !compose && !p.dithered &&
+           !flip && u[FogDistance][0]<=0 && source.plan->plainUVs(source.uv.bytes,source.uv.version))
+            return plainWorld(refs,end,grid);
+        for(unsigned base=0;base<end && ok;base+=corners::batch) {
+            const unsigned n=std::min(end-base,corners::batch);
+            for(unsigned j=0;j<n;++j) {
+                const unsigned i=base+j,prior=refs[i];
+                auto& v=vertices[j];
+                if(prior==j || (prior&corners::grid)) {
+                    const auto point=convert<true>(i,scene_check::reference ? nullptr : grid.sample(prior));
                     v=point;
                     if(compose) biases[j]=point.bias;
                 } else {
@@ -448,7 +561,15 @@ struct Batch {
     void flush(){
         if(count && ok) {
             const auto* bias=compose ? biases : nullptr;
-            ok=scene ? gpu::drawScene(state,vertices,count,bias) : gpu::draw(state,vertices,count,bias);
+            if(cover::world.recording) {
+                if(p.kind==Pipeline::World && !p.dithered && !state.blend && !state.alphaTest &&
+                   state.depthWrite && cover::world.eligible(state)) {
+                    ok=gpu::primeDepth(state,vertices,count);
+                    if(ok) cover::world.record(state,vertices,unsigned(count));
+                }
+            } else {
+                ok=scene ? gpu::drawScene(state,vertices,count,bias) : gpu::draw(state,vertices,count,bias);
+            }
         }
         count=0;
     }
@@ -662,7 +783,7 @@ void submit(GLenum mode, GLint first, GLsizei count) {
 #ifndef BARONY_PS3_CPU_MODELS
         if(!pick && first==0 && b.source.model.data && end==b.source.model.vertexCount()) {
             const auto mvp=models::product(b.u[Proj],models::product(b.u[View],b.u[Model]));
-            if(bounds(b.source.model).offscreen(mvp,b.u)) {
+            if(bounds(b.source.model).offscreen(mvp,b.u,&b.state,end)) {
 #ifdef BARONY_PS3_DEBUG_PROFILE
                 ++cost.culledCalls;
                 cost.culledVertices+=count;

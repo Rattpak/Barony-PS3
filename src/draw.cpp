@@ -1915,6 +1915,39 @@ void raycast(const view_t& camera, Sint8 (*minimap)[MINIMAP_MAX_DIMENSION], bool
                     break;
                 }
                 
+#ifdef BARONY_PS3
+                // Distance only increases. Beyond the discovery radius no
+                // layer can update the minimap or contribute another result.
+                if (d >= raycastMaxDist) { break; }
+                static_assert(MAPLAYERS == 3 && OBSTACLELAYER == 1);
+                const int here = iny + inx * mh;
+                const int prev = iny2 + inx2 * mh;
+                const auto* column = tiles + here * MAPLAYERS;
+                const auto solid = [](Sint32 tile) { return tile && tile != TRANSPARENT_TILE; };
+                const bool wall = d > dstart && solid(column[1]);
+                // Only the obstacle layer emits a result. A wall is visible
+                // from an open previous cell, a floor from any previous cell.
+                if (wall ? !solid(tiles[prev * MAPLAYERS + 1]) : column[0] != 0) {
+                    const auto& l = lights[prev];
+                    bool visible = l.x > 1.f || l.y > 1.f || l.z > 1.f;
+                    if (!visible && !ins.fillWithColor) {
+                        const int dx = posx - inx2, dy = posy - iny2;
+                        visible = dx * dx + dy * dy < 10;
+                    }
+                    const int value = wall ? 2 : 1;
+                    if (visible && (ins.fillWithColor || minimap[iny][inx] != value)) {
+                        const int color = ins.fillWithColor ? value : value + 2;
+                        if (WriteOutsSequentially) {
+                            result.push_back({inx, iny, color});
+                        } else {
+                            minimap[iny][inx] = color;
+                        }
+                    }
+                }
+                // A nonzero floor counts even when it uses the transparent
+                // tile. The ray can pass a wall with no floor or ceiling.
+                if (wall && column[0] && solid(column[2])) { break; }
+#else
                 // check against tiles in each map layer
                 bool zhit[MAPLAYERS] = { false };
                 for (int z = 0; z < MAPLAYERS; z++) {
@@ -2027,6 +2060,7 @@ void raycast(const view_t& camera, Sint8 (*minimap)[MINIMAP_MAX_DIMENSION], bool
                 if (wallhit == true) {
                     break;
                 }
+#endif
             }
             while (d < dend);
         }
@@ -2173,6 +2207,14 @@ void drawEntities3D(view_t* camera, int mode)
     {
         Entity* entity = (Entity*)node->element;
         nextnode = node->next;
+#if defined(BARONY_PS3) && defined(__PPU__)
+        if (nextnode && nextnode->element) {
+            auto* upcoming = static_cast<Entity*>(nextnode->element);
+            __builtin_prefetch(&upcoming->flags);
+            __builtin_prefetch(&upcoming->dithering);
+            __builtin_prefetch(&upcoming->x);
+        }
+#endif
         if ( node->next == nullptr && node->list == map.entities )
         {
             if ( map.worldUI && map.worldUI->first )
@@ -3939,6 +3981,12 @@ bool behindCamera(const view_t& camera, real_t x, real_t y)
 
 static inline bool testTileOccludes(const map_t& map, int index) {
     assert(index >= 0 && index <= map.width * map.height * MAPLAYERS - MAPLAYERS);
+#ifdef BARONY_PS3
+    // The three-word column stride leaves every other 64-bit load unaligned.
+    const auto* tile = map.tiles + index;
+    return tile[0] && tile[1] && tile[2] && tile[0] != TRANSPARENT_TILE
+        && tile[1] != TRANSPARENT_TILE && tile[2] != TRANSPARENT_TILE;
+#else
     const Uint64& t0 = *(Uint64*)&map.tiles[index];
     const Uint32& t1 = *(Uint32*)&map.tiles[index + 2];
     return (t0 & 0xffffffff00000000) // is floor != 0
@@ -3947,6 +3995,7 @@ static inline bool testTileOccludes(const map_t& map, int index) {
 		&& (((t0 & 0xffffffff00000000) >> 32) != TRANSPARENT_TILE)  // is floor != TRANSPARENT_TILE
 		&& ((t0 & 0x00000000ffffffff) != TRANSPARENT_TILE)  // is obstacle layer != TRANSPARENT_TILE
 		&& (t1 != TRANSPARENT_TILE); // is ceiling != TRANSPARENT_TILE
+#endif
 }
 
 void occlusionCulling(map_t& map, view_t& camera)
@@ -3982,6 +4031,121 @@ void occlusionCulling(map_t& map, view_t& camera)
 
     // clear vismap
     memset(camera.vismap, 0, sizeof(bool) * size);
+#ifdef BARONY_PS3
+    const int w = map.width, h = map.height;
+    const ViewCone cone(camera);
+    // Cache opacity only for this pass. Doors and destructible tiles may
+    // change between calls, even when the camera has not moved.
+    enum : unsigned char { Unknown = 0, Blocked = 1, Clear = 2, Direct = 4, Queued = 8 };
+    static std::vector<unsigned char> cells;
+    cells.assign(size, Unknown);
+    auto blocked = [&](int index) {
+        auto& cell = cells[index];
+        if (cell == Unknown) {
+            cell = testTileOccludes(map, index * MAPLAYERS) ? Blocked : Clear;
+        }
+        return cell == Blocked;
+    };
+
+    // Every target uses the same 3x3 set of source cells. Clamping at
+    // map edges used to test the same source more than once.
+    struct Point { int x, y; };
+    Point sources[9];
+    int count = 0;
+    for (int x = std::max(0, camx - 1); x <= std::min(w - 1, camx + 1); ++x) {
+        for (int y = std::max(0, camy - 1); y <= std::min(h - 1, camy + 1); ++y) {
+            if (!blocked(x * h + y)) { sources[count++] = {x, y}; }
+        }
+    }
+
+    // For each column, intersect its clear span with every column back
+    // to the camera. The entire rectangle to each marked tile is clear,
+    // so the ray to the camera (one of the sources) must also be clear.
+    // Only skip the line test. The view cone and flood still apply.
+    auto markDirect = [&](int index) {
+        if (blocked(index)) { return false; }
+        cells[index] |= Direct;
+        return true;
+    };
+    auto sweep = [&](int step) {
+        int lo = 0, hi = h - 1;
+        for (int x = camx; x >= 0 && x < w; x += step) {
+            if (!markDirect(x * h + camy)) { break; }
+            int y = camy - 1;
+            while (y >= lo && markDirect(x * h + y)) { --y; }
+            lo = y + 1;
+            y = camy + 1;
+            while (y <= hi && markDirect(x * h + y)) { ++y; }
+            hi = y - 1;
+        }
+    };
+    sweep(1);
+    sweep(-1);
+
+    auto visible = [&](int u, int v) {
+        if (u == camx && v == camy) { return true; }
+        if (cone.behind(camera, real_t(u) + 0.5, real_t(v) + 0.5)) { return false; }
+        if (cells[u * h + v] & Direct) { return true; }
+        for (int n = 0; n < count; ++n) {
+            // Walk from the target toward the source with the original
+            // Bresenham half-step and tie rule. Both endpoints are clear.
+            const int dx = u - sources[n].x, dy = v - sources[n].y;
+            int major = abs(dx), minor = abs(dy);
+            int advance = dx > 0 ? -h : h, cross = dy > 0 ? -1 : 1;
+            if (major < minor) {
+                std::swap(major, minor);
+                std::swap(advance, cross);
+            }
+            int error = major >> 1;
+            int index = u * h + v;
+            bool hit = false;
+            for (int i = 1; i < major; ++i) {
+                index += advance;
+                error += minor;
+                if (error >= major) {
+                    error -= major;
+                    index += cross;
+                }
+                if (blocked(index)) { hit = true; break; }
+            }
+            if (!hit) { return true; }
+        }
+        return false;
+    };
+
+    static std::vector<Point> open;
+    open.clear();
+    open.reserve(size);
+    auto enqueue = [&](int x, int y) {
+        const int index = x * h + y;
+        if (!(cells[index] & Queued) && !blocked(index)) {
+            cells[index] |= Queued;
+            open.push_back({x, y});
+        }
+    };
+    // Always visit the camera itself, including when embedded in a wall.
+    open.push_back({camx, camy});
+    if (!blocked(camx * h + camy)) { cells[camx * h + camy] |= Queued; }
+    while (!open.empty()) {
+        const auto p = open.back();
+        open.pop_back();
+        if (!visible(p.x, p.y)) { continue; }
+
+        // The traversal reads only cells, never the expanded output. Emit
+        // the one-tile border here instead of a second full-map sweep.
+        auto markColumn = [&](int i) {
+            if (p.y > 0) { camera.vismap[i - 1] = true; }
+            camera.vismap[i] = true;
+            if (p.y + 1 < h) { camera.vismap[i + 1] = true; }
+        };
+        const int index = p.x * h + p.y;
+        markColumn(index);
+        if (p.x + 1 < w) { markColumn(index + h); enqueue(p.x + 1, p.y); }
+        if (p.y + 1 < h) { enqueue(p.x, p.y + 1); }
+        if (p.x > 0) { markColumn(index - h); enqueue(p.x - 1, p.y); }
+        if (p.y > 0) { enqueue(p.x, p.y - 1); }
+    }
+#else
 	camera.vismap[camy + camx * map.height] = true;
 
     const int hoff = MAPLAYERS;
@@ -3993,23 +4157,9 @@ void occlusionCulling(map_t& map, view_t& camera)
 	// constrained platforms like nintendo.
 	// plus this function isn't threaded so who cares.
     static std::vector<std::pair<int, int>> open;
-#ifdef BARONY_PS3
-    const ViewCone cone(camera);
-    // The stack stores only in-bounds tiles. Membership needs one byte
-    // per tile and no tree nodes or allocations once the map is warm.
-    static std::vector<unsigned char> visited;
-    visited.assign(size, 0);
-    auto discover = [&](int u, int v) {
-        auto& flag = visited[v + u * map.height];
-        if (flag) return false;
-        flag = 1;
-        return true;
-    };
-#else
     static std::set<std::pair<int, int>> closed;
     closed.clear();
     auto discover = [](int u, int v) { return closed.emplace(u, v).second; };
-#endif
 	open.clear();
 	open.reserve(size);
     open.emplace_back(camx, camy);
@@ -4024,11 +4174,7 @@ void occlusionCulling(map_t& map, view_t& camera)
         if (camera.vismap[v + u * map.height]) {
             goto next;
         }
-#ifdef BARONY_PS3
-        if (cone.behind(camera, (real_t)u + 0.5, (real_t)v + 0.5)) {
-#else
         if (behindCamera(camera, (real_t)u + 0.5, (real_t)v + 0.5)) {
-#endif
             goto next;
         }
         for (int foo = -1; foo <= 1; ++foo) {
@@ -4171,6 +4317,7 @@ void occlusionCulling(map_t& map, view_t& camera)
 		}
 	}
 	memcpy(camera.vismap, vmap, size);
+#endif
 }
 
 float foverflow() {

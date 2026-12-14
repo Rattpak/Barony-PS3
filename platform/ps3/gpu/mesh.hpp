@@ -1,5 +1,10 @@
 #pragma once
 #include "gpu.hpp"
+#include <cstring>
+
+#ifndef BARONY_PS3_FAST_MESH
+#define BARONY_PS3_FAST_MESH 1
+#endif
 
 namespace barony::gpu::mesh {
 // Compact immutable model vertices in local memory. Supplies homogeneous w
@@ -30,6 +35,7 @@ struct Source {
     const void *data;
     Pack pack;
     const Slices *visible=nullptr;
+    bool unitAlpha=false; // pack always writes 1.f in vertex.color.w
 };
 struct Transform {
     // Four model-view-projection rows, three RGB remap rows, two UV rows
@@ -42,6 +48,25 @@ struct Stats { uint32_t hits,misses,uploaded,used,wraps; };
 Stats stats();
 
 namespace detail {
+// mesh_identity.vp fuses the RGB modulation and alpha into one MUL.
+// Keep arbitrary remaps and unknown vertex alpha on the original program.
+inline bool identityColor(const Source& source,const Transform& transform) {
+    static constexpr float rgb[3][4]={{1,0,0,0},{0,1,0,0},{0,0,1,0}};
+    return source.unitAlpha && !std::memcmp(transform.rows+4,rgb,sizeof(rgb));
+}
+
+enum class Path : uint8_t { Standard, Identity, Direct };
+inline Path selectPath(bool fast, bool textured, const Source& source, const Transform& transform) {
+    if (!fast || !identityColor(source,transform)) return Path::Standard;
+    // Textured models without ambient or solid addends can pass c[11]
+    // straight through, including nonzero highlights. Keep bright models
+    // and any nonzero channel (including alpha) on the full lighting path.
+    static constexpr float zero[4]{};
+    if (textured && !std::memcmp(transform.rows[10],zero,sizeof zero) &&
+        !std::memcmp(transform.rows[12],zero,sizeof zero)) return Path::Direct;
+    return Path::Identity;
+}
+
 constexpr unsigned vertices=524288;
 struct Cache {
     struct Entry { uint32_t slot,revision,count,first:31,indexed:1; };

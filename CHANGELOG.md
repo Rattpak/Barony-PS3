@@ -1,5 +1,17 @@
 # PS3 changelog
 
+## 1.12
+
+- Restored full-detail Labyrinth ceilings and pillars at all distances. Removed the extra distance fade and draw limit from 1.11.
+- Skip hidden voxel faces and use nearby walls to reduce shading work. Four 1080p scene comparisons matched the full-detail reference pixel for pixel before the HUD was drawn.
+- Added a 21-view Labyrinth benchmark and a tool to compare screenshots.
+- Added color-coded usage bars and sortable columns to the dev tool's Memory tab.
+
+## 1.11
+
+- Reduced repeated work in lighting, pathfinding, collision checks, the HUD and minimap.
+- Preloaded level-up and combat status icons.
+
 ## 1.10
 
 - Added a [Memory tab](tools/ps3/devtool/README.md#memory-pools) to the PC dev tool. It shows current usage, session peaks and changes since entering the floor. You can set warnings for individual pools.

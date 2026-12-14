@@ -450,6 +450,36 @@ bool entityInsideEntity(Entity* entity1, Entity* entity2)
 	return false;
 }
 
+#ifdef BARONY_PS3
+namespace {
+// Collision probes always request a radius of two tiles. Keep the same
+// x-major list order as getEntitiesWithinRadius without a heap allocation.
+class CollisionTiles {
+    list_t* lists[25];
+    int count = 0;
+public:
+    CollisionTiles(real_t x, real_t y, bool allEntities = false) {
+        if (allEntities) {
+            lists[count++] = map.entities;
+            return;
+        }
+        auto& grid = TileEntityList.gridEntities;
+        constexpr int width = sizeof(grid) / sizeof(grid[0]);
+        constexpr int height = sizeof(grid[0]) / sizeof(grid[0][0]);
+        const int u = static_cast<int>(x) >> 4;
+        const int v = static_cast<int>(y) >> 4;
+        for (int i = std::max(0, u - 2); i <= std::min(width - 1, u + 2); ++i) {
+            for (int j = std::max(0, v - 2); j <= std::min(height - 1, v + 2); ++j) {
+                lists[count++] = &grid[i][j];
+            }
+        }
+    }
+    list_t* const* begin() const { return lists; }
+    list_t* const* end() const { return lists + count; }
+};
+}
+#endif
+
 /*-------------------------------------------------------------------------------
 
 	entityInsideSomething
@@ -492,10 +522,13 @@ bool entityInsideSomething(Entity* entity)
 	}
 
 	// test against entities
+#ifdef BARONY_PS3
+	const CollisionTiles entLists(entity->x, entity->y);
+#else
 	std::vector<list_t*> entLists = TileEntityList.getEntitiesWithinRadiusAroundEntity(entity, 2);
-	for ( std::vector<list_t*>::iterator it = entLists.begin(); it != entLists.end(); ++it )
+#endif
+	for ( auto* currentList : entLists )
 	{
-		list_t* currentList = *it;
 		for ( node_t* node = currentList->first; node != nullptr; node = node->next )
 		{
 			Entity* testEntity = (Entity*)node->element;
@@ -1135,6 +1168,9 @@ int barony_clear(real_t tx, real_t ty, Entity* my)
 		}
 	}
 
+#ifdef BARONY_PS3
+	const CollisionTiles entLists(tx, ty, multiplayer == CLIENT);
+#else
 	std::vector<list_t*> entLists;
 	if ( multiplayer == CLIENT )
 	{
@@ -1144,6 +1180,7 @@ int barony_clear(real_t tx, real_t ty, Entity* my)
 	{
 		entLists = TileEntityList.getEntitiesWithinRadius(static_cast<int>(tx) >> 4, static_cast<int>(ty) >> 4, 2);
 	}
+#endif
 
 	Monster type = NOTHING;
 	if ( my && isMonster )
@@ -1151,9 +1188,8 @@ int barony_clear(real_t tx, real_t ty, Entity* my)
 		type = my->getMonsterTypeFromSprite();
 	}
 	bool entityDodgeChance = false;
-	for ( std::vector<list_t*>::iterator it = entLists.begin(); it != entLists.end(); ++it )
+	for ( auto* currentList : entLists )
 	{
-		list_t* currentList = *it;
 		for ( node = currentList->first; node != nullptr; node = node->next )
 		{
 			entity = (Entity*)node->element;
@@ -2834,10 +2870,13 @@ int checkObstacle(long x, long y, Entity* my, Entity* target, bool useTileEntity
 			}
 			else
 			{
+#ifdef BARONY_PS3
+				const CollisionTiles entLists(x, y);
+#else
 				std::vector<list_t*> entLists = TileEntityList.getEntitiesWithinRadius(static_cast<int>(x) >> 4, static_cast<int>(y) >> 4, 2);
-				for ( std::vector<list_t*>::iterator it = entLists.begin(); it != entLists.end(); ++it )
+#endif
+				for ( auto* currentList : entLists )
 				{
-					list_t* currentList = *it;
 					for ( node = currentList->first; node != nullptr; node = node->next )
 					{
 						entity = (Entity*)node->element;

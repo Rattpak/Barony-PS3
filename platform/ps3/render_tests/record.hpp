@@ -138,6 +138,7 @@ bool draw(const State &state, const Vertex *vertices, size_t count, const Bias *
     if (bias) draws.back().bias.assign(bias,bias+count);
     return true;
 }
+bool primeDepth(const State&,const Vertex*,size_t) { return true; }
 bool drawScene(const State &state, const Vertex *vertices, size_t count, const Bias *bias)
 {
     if (!draw(state,vertices,count,bias)) return false;

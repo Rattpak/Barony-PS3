@@ -11,6 +11,7 @@ FIXTURE = r"""
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <queue>
 #include <random>
 #include <unordered_map>
@@ -42,12 +43,68 @@ int lastGeneratePathTries;
 int pathCheckObstacle(int, int, Entity*, Entity*) { std::abort(); }
 uint64_t fingerprint;
 #include "common.inc"
+int *pathMapFlying, *pathMapGrounded;
+bool water, lava, openGate;
+int allocations, notifications, checkedGate;
+void actMonster() {}
+struct Entity {
+    void (*behavior)() = actMonster;
+    bool isWaterWalking() const { return water; }
+    bool isLavaWalking() const { return lava; }
+    int getUID() const { return 1; }
+};
+struct GateGraph {
+    enum { GATE_GRAPH_GROUNDED, GATE_GRAPH_FLYING };
+    bool bIsInit = true;
+    int index;
+    bool generatePath(Entity*, int, int, int, int) { checkedGate = index; return openGate; }
+} gateGraph[] = {{true, 0}, {true, 1}};
+struct { void updateOnPathFail(int, Entity*) { ++notifications; } } monsterAllyFormations;
+const bool debug = false;
+const auto* cvar_pathing_debug = &debug;
+std::chrono::high_resolution_clock::time_point pathtime;
+std::chrono::microseconds ms;
+struct { std::chrono::microseconds gui2; } DebugStats;
 namespace stock {
 #include "search.inc"
+#include "setup.inc"
 }
 #define BARONY_PS3
 namespace ppu {
 #include "search.inc"
+#include "setup.inc"
+}
+void checkSetup() {
+    int ground[] = {2, 2, 0, 3, 2, 3}, air[] = {1, 2, 1, 0, 1, 3};
+    map = {2, 3};
+    Entity monster;
+    for (int mode = 0; mode < 64; ++mode) {
+        water = mode & 1; lava = mode & 2; playerCheckPathToExit = mode & 4;
+        bool levitating = mode & 8; openGate = mode & 16; loading = mode & 32;
+        pathMapGrounded = loading ? nullptr : ground;
+        pathMapFlying = loading ? nullptr : air;
+        bool flight = water || lava || playerCheckPathToExit || levitating;
+        int* zones = flight ? air : ground;
+        for (int from = 0; from < 6; ++from) for (int to = 0; to < 6; ++to) {
+            bool sameZone = from != to && zones[from] && zones[from] == zones[to];
+            bool accepted = loading || (sameZone && openGate);
+            for (auto setup : {stock::prepare, ppu::prepare}) {
+                allocations = notifications = 0; checkedGate = -1;
+                int* grid = setup(from/3, from%3, to/3, to%3, &monster, levitating, GENERATE_PATH_ALLY_FOLLOW);
+                if (bool(grid) != accepted || notifications != !accepted
+                    || allocations != int(accepted || setup == stock::prepare)
+                    || checkedGate != (!loading && sameZone ? int(flight) : -1)) std::abort();
+                if (grid) {
+                    if (grid == zones) std::abort();
+                    for (int i = 0; i < 6; ++i)
+                        if (grid[i] != (loading ? 0 : zones[i])) std::abort();
+                    free(grid);
+                }
+            }
+        }
+    }
+    loading = playerCheckPathToExit = false;
+    std::puts("PASS 2304 path setup cases, no private map allocated for PS3 rejections");
 }
 using Search = decltype(&stock::search);
 struct Room {
@@ -73,6 +130,7 @@ uint64_t run(const Room& room, Search search) {
     return result;
 }
 int main() {
+    checkSetup();
     std::mt19937 rng(371970);
     std::vector<Room> rooms;
     const int limits[] = {40, 200, 200, 200, 1000, 2000};
@@ -117,6 +175,14 @@ int main() {
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[3]
     src = (root / "src/paths.cpp").read_text()
+    setup = """
+void* calloc(size_t n, size_t size) { ++allocations; return std::calloc(n, size); }
+void* malloc(size_t size) { ++allocations; return std::malloc(size); }
+int* prepare(int x1, int y1, int x2, int y2, Entity* my, bool levitating, GeneratePathTypes pathingType) {
+"""
+    start = src.index("const size_t pathTiles =")
+    setup += src[start:src.index("// for boulders falling", start)]
+    setup += "return pathMap;\n}\n"
     common = src[src.index("Uint32 heuristic("):src.index("\n/*---", src.index("Uint32 heuristic("))]
     common += src[src.index("typedef std::pair<int, int> pairtype;"):src.index("static std::chrono", src.index("struct pair_hash"))]
     # Extract the production queue, expansion, scoring and retrace loops.
@@ -137,6 +203,7 @@ if __name__ == "__main__":
         out = Path(tmp)
         (out / "common.inc").write_text(common)
         (out / "search.inc").write_text(code)
+        (out / "setup.inc").write_text(setup)
         (out / "test.cpp").write_text(FIXTURE)
         for flags in (["-O2", "-DNDEBUG"], ["-O1", "-fsanitize=address,undefined", "-no-pie"]):
             subprocess.run(["g++", "-std=c++17", "-I", str(root), "-Wall", "-Wextra", "-Werror",

@@ -29,6 +29,8 @@ for build in "${builds[@]}"; do
     fi
     g++ "${flags[@]}" "${mode[@]}" "${files[@]}" -o "$out/$build"
     "$out/$build" | tee "$out/$build.log"
+    g++ "${flags[@]}" "${mode[@]}" "$src/render_tests/world_cover.cpp" -o "$out/cover-$build"
+    "$out/cover-$build"
 done
 cmp "$out/sanitized.log" "$out/optimized.log"
 python3 -B "$src/render_tests/light.py"

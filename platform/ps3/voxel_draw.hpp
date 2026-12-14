@@ -2,9 +2,36 @@
 #include "render.hpp"
 #include "gpu/mesh.hpp"
 #include "voxel_faces.hpp"
+#include "metrics/scene_check.hpp"
 #include "src/engine/voxel_mesh.hpp"
+#if defined(__PPU__) && defined(__ALTIVEC__)
+#include <altivec.h>
+#undef vector
+#undef bool
+#undef pixel
+#endif
 
 namespace barony::render::models {
+inline void lightTexels(const float* in,unsigned char* out,size_t count) {
+    size_t i=0;
+#if defined(__PPU__) && defined(__ALTIVEC__)
+    // VMX loads/stores round the address down. Keep unaligned inputs
+    // and the last one to three pixels on the scalar path.
+    if(!((uintptr_t(in)|uintptr_t(out))&15)) {
+        const auto convert=[](const float* p) {
+            const auto v=vec_min(vec_max(vec_ld(0,p),vec_splats(0.f)),vec_splats(1.f));
+            return vec_ctu(vec_madd(v,vec_splats(255.f),vec_splats(.5f)),0);
+        };
+        for(;i+16<=count;i+=16) {
+            const auto a=vec_pack(convert(in+i),convert(in+i+4));
+            const auto b=vec_pack(convert(in+i+8),convert(in+i+12));
+            vec_st(vec_pack(a,b),0,out+i);
+        }
+    }
+#endif
+    for(;i<count;++i) out[i]=channel(in[i]);
+}
+
 inline float opacity(const Program& program) {
     if(!program.dithered) return 1.f;
     const float a=program.u[Dither][0];
@@ -59,7 +86,7 @@ inline gpu::mesh::Result draw(State state,const Program& p,const voxels::View& v
             // The upload lives through the last draw for this camera, and
             // glTexImage2D retires it through the normal texture fence.
             Bytes texels(light->light.size());
-            for(size_t i=0;i<texels.size();++i) texels[i]=channel(light->light[i]);
+            lightTexels(light->light.data(),texels.data(),texels.size());
             light->device=gpu::upload(light->w,light->h,texels.data(),light->w*4);
             if(!light->device) return gpu::mesh::Result::Fallback;
         }
@@ -68,9 +95,11 @@ inline gpu::mesh::Result draw(State state,const Program& p,const voxels::View& v
         state.repeat=false;
     }
     gpu::mesh::Source source{ctx.array,voxels::store.revision(),view.vertexCount(),&view,pack};
+    source.unitAlpha=!scene_check::reference;
     const auto matrix=transform(p,!p.bright,mvp);
     gpu::mesh::Slices slices;
-    if(faces::select(slices,state,view,source.slot,source.revision,matrix)) source.visible=&slices;
+    if(!scene_check::reference && faces::select(slices,state,view,source.slot,source.revision,matrix))
+        source.visible=&slices;
     return gpu::mesh::draw(state,source,matrix,scene);
 }
 }

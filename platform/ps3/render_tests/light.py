@@ -33,6 +33,9 @@ def run():
     light = (ROOT / "src/light.cpp").read_text(encoding="utf-8")
     start = light.index("light_t* lightSphereShadow(")
     end = light.index('#include "rapidjson/document.h"', start)
+    objects = (ROOT / "src/objects.cpp").read_text(encoding="utf-8")
+    remove = objects.index("void lightDeconstructor(void* data)")
+    cleanup = objects[remove:objects.index("\n/*---", remove)]
     main = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
     sign = main.index("int sgn(real_t x)")
     sign_end = main.index("\n}", sign) + 2
@@ -41,7 +44,7 @@ def run():
     # Keep sgn in its own translation unit, just like the game.
     with tempfile.TemporaryDirectory(prefix="barony-light-") as tmp:
         out = Path(tmp)
-        (out / "light_functions.inc").write_text(light[start:end], encoding="utf-8")
+        (out / "light_functions.inc").write_text(light[start:end] + cleanup, encoding="utf-8")
         (out / "sign.cpp").write_text("using real_t=double;\n" + main[sign:sign_end], encoding="utf-8")
         flags = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", tmp,
                  str(HERE / "light.cpp"), str(out / "sign.cpp"), "-o", str(out / "check")]

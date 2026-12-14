@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu.hpp"
 #include "surface_size.hpp"
+#include <cstring>
 
 namespace barony::gpu::detail {
 
@@ -34,8 +35,16 @@ inline Layout layout(const State &s, Rect screen, bool clear)
 
 inline uint32_t pack(const uint8_t *rgba)
 {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    // RGBA is already in register order on PPU. Copying one word also
+    // permits unaligned rows without aliasing the byte storage.
+    uint32_t word;
+    std::memcpy(&word,rgba,sizeof(word));
+    return (word>>8)|(word<<24);
+#else
     return uint32_t(rgba[3]) << 24 | uint32_t(rgba[0]) << 16 |
            uint32_t(rgba[1]) << 8 | rgba[2];
+#endif
 }
 
 inline void unpack(uint32_t argb, uint8_t *rgba)
