@@ -56,8 +56,14 @@ Some prompts show the touchpad and Options icons for Select and Start. The curre
 
 ## Multiplayer
 
-The PS3 uses `10.1.1.2` and connects only to `10.1.1.1` on the dedicated link. For local co-op, run the matching Windows reference build at `10.1.1.1` and join the lobby before the host starts the game.
+Use matching Barony v5.0.2 builds. On the same network, you can connect directly without a PC relay.
 
-To try joining a friend's PC lobby over ZeroTier, follow the [dev tool instructions](../tools/ps3/devtool/README.md#join-a-friends-pc-game-over-zerotier). Enter your friend's ZeroTier address in the PC tool. On PS3, use Direct Connect with `10.1.1.1:57165`. The relay works independently of the optional PS3 command interface.
+1. On the host PS3, check **Settings → Online → LAN → Port** (default UDP `57165`). Select **Host LAN Party** and share the local IPv4 address and port shown in the lobby with the other player.
+2. On the joining PS3, press **Square** in **Lobby Browser** to open Direct Connect. Enter the host's address and port, press **Start** and select **Connect**.
+3. Wait until both players appear in the lobby before starting the game.
 
-The relay has only been tested with simulated players on one PC. Compatibility with the retail Steam client still needs testing. Steam invites and matchmaking are unavailable.
+For internet play, see [PS3 hosting and joining](../tools/ps3/devtool/README.md#ps3-hosting-and-joining). **Request UPnP** is off by default. **UPnP active** confirms a temporary router mapping. Connections can still fail if the host is behind another router or carrier-grade NAT. LAN lobbies have no password.
+
+If the PS3 connects only to a dedicated PC at `10.1.1.1`, use the PC relay with [Direct IPv4](../tools/ps3/devtool/README.md#join-a-ps3-or-pc-host-by-ipv4) or [ZeroTier](../tools/ps3/devtool/README.md#join-a-friends-pc-game-over-zerotier). Join `10.1.1.1:57165` on the PS3. The relay works independently of the optional PS3 command interface.
+
+The PS3 and Windows reference build each hosted a two-player game on a direct cable. The relay and UPnP passed local simulations. A live router, internet play, two PS3s and the retail Steam client still need testing. Steam invites and matchmaking are unavailable.

@@ -486,21 +486,28 @@ async function screenshot() {
   }
 }
 
-let relay, relayTimer, relayRequest=0, relayAction="", relayProblem="", editedHost=false;
+let relay, relayTimer, relayRequest=0, relayAction="", relayProblem="", editedTarget=false;
 function showRelay() {
   const demo=config?.demo, on=!!relay?.running, host=$("relayHost"), toggle=$("relayToggle");
-  const disabled=!config || demo || !relay || !!relayAction;
+  const mode=$("relayMode"), port=$("relayPort"), legacy=relay && !relay.mode;
+  const disabled=!config || demo || !relay || !!relayAction || (legacy && !on);
   visible("relayBadge",on);
-  const state=demo ? "Simulation · UDP disabled" : relayAction==="start" ? "Checking ZeroTier…" :
+  const state=demo ? "Simulation · UDP disabled" : relayAction==="start" ? "Checking route…" :
     relayAction==="stop" ? "Stopping…" : relay?.state || (relay===null ? "Status unavailable" : "Checking…");
   if($("relayState").textContent!==state) text("relayState",state);
   $("relayState").classList.toggle("active",on);
-  host.disabled=disabled || on;
-  if(relay?.host && (on || !editedHost) && host.value!==relay.host) host.value=relay.host;
-  toggle.disabled=disabled || (!on && !host.value.trim());
+  mode.disabled=host.disabled=port.disabled=disabled || on;
+  if(relay?.host && (on || !editedTarget)) {
+    mode.value=relay.mode || "zerotier";
+    host.value=relay.host;
+    port.value=relay.host_port ?? 57165;
+  }
+  visible("relayViaDirect",mode.value==="direct");
+  visible("relayViaZeroTier",mode.value==="zerotier");
+  toggle.disabled=disabled || (!on && (!host.value.trim() || !port.value));
   toggle.classList.toggle("stop",on);
   text("relayToggle",on ? "Stop relay" : "Start relay");
-  const error=relayProblem || relay?.error || "";
+  const error=relayProblem || relay?.error || (legacy ? "Restart Barony Dev Tool.cmd after play to enable Direct IPv4." : "");
   if($("relayError").textContent!==error) text("relayError",error);
   visible("relayError",!!error);
   text("relayLocal",relay?.local || null);
@@ -522,7 +529,11 @@ async function updateRelay(action="") {
   const options={signal:AbortSignal.timeout(action ? 15000 : 2500)};
   if(action) {
     const body={action};
-    if(action==="start") body.host=$("relayHost").value.trim();
+    if(action==="start") {
+      body.host=$("relayHost").value.trim();
+      body.mode=$("relayMode").value;
+      body.port=$("relayPort").valueAsNumber;
+    }
     options.method="POST";
     options.headers={"Content-Type":"application/json","X-Barony-Token":config.token};
     options.body=JSON.stringify(body);
@@ -551,9 +562,23 @@ async function updateRelay(action="") {
     relayTimer=setTimeout(updateRelay,$("networkPanel").hidden ? 5000 : 1000);
 }
 
-$("relayHost").oninput=()=>{editedHost=true;relayProblem="";showRelay();};
+function splitRelayEndpoint() {
+  const match=$("relayHost").value.trim().match(/^([0-9.]+):([0-9]{1,5})$/);
+  if(match) {
+    $("relayHost").value=match[1];
+    $("relayPort").value=match[2];
+  }
+}
+$("relayForm").oninput=event=>{
+  editedTarget=true;
+  relayProblem="";
+  if(event.inputType==="insertFromPaste") splitRelayEndpoint();
+  showRelay();
+};
+$("relayHost").onchange=splitRelayEndpoint;
 $("relayForm").onsubmit=e=>{
   e.preventDefault();
+  splitRelayEndpoint();
   if(!$("relayToggle").disabled) updateRelay(relay.running ? "stop" : "start");
 };
 

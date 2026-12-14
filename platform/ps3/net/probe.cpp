@@ -1,6 +1,7 @@
 // Offline link test. Taking volatile addresses keeps the transport symbols in
 // the ELF even with section GC. This probe never opens a socket.
 #include <SDL_net.h>
+#include "lan.h"
 #include <cstdio>
 #include <cstring>
 
@@ -12,7 +13,8 @@ template<auto Function> static bool linked() {
 int main(int, char**) {
     static_assert(SDL_NET_COMPILEDVERSION == SDL_VERSIONNUM(2, 2, 0));
     static_assert(SDL_BYTEORDER == SDL_BIG_ENDIAN && SDL_DATA_ALIGNED == 1);
-    if (!(linked<SDLNet_UDP_Open>() && linked<SDLNet_UDP_Close>() &&
+    if (!(linked<barony_lan_ipv4>() && linked<barony_lan_gateway>() && linked<barony_lan_netmask>() &&
+          linked<SDLNet_UDP_Open>() && linked<SDLNet_UDP_Close>() &&
           linked<SDLNet_UDP_Send>() && linked<SDLNet_UDP_Recv>() &&
           linked<SDLNet_TCP_Open>() && linked<SDLNet_TCP_Close>() &&
           linked<SDLNet_TCP_Send>() && linked<SDLNet_TCP_Recv>() &&
@@ -42,6 +44,11 @@ int main(int, char**) {
         !SDLNet_SocketReady(nullptr) &&
         SDLNet_ResolveHost(&peer, "10.1.1.1", 57165) == 0 &&
         peer.host == 0x0a010101 && peer.port == 57165 &&
+        SDLNet_ResolveHost(&peer, "192.168.20.4", 57165) == 0 &&
+        peer.host == 0xc0a81404 && peer.port == 57165 &&
+        std::strcmp(SDLNet_ResolveIP(&peer), "192.168.20.4") == 0 &&
+        SDLNet_ResolveHost(&peer, nullptr, 57165) == 0 && peer.host == 0 &&
+        SDLNet_ResolveHost(&peer, "10.1.1.1", 57168) < 0 &&
         SDLNet_ResolveHost(&peer, "255.255.255.255", 57165) < 0;
     SDLNet_FreeSocketSet(sockets);
     SDLNet_FreePacket(packet);

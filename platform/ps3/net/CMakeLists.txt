@@ -29,7 +29,7 @@ target_compile_options(barony_net PRIVATE -Werror=implicit-function-declaration)
 target_include_directories(barony_net PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
     PUBLIC "${upstream}" "${ports}/include/SDL2" "${sdk}/ppu/include")
 target_link_directories(barony_net PUBLIC "${ports}/lib" "${sdk}/ppu/lib")
-target_link_libraries(barony_net PUBLIC SDL2 net sysmodule)
+target_link_libraries(barony_net PUBLIC SDL2 net netctl sysmodule)
 
 if(PROJECT_IS_TOP_LEVEL AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(net_probe probe.cpp)

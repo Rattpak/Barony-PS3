@@ -1,5 +1,17 @@
 # PS3 changelog
 
+## 1.12.2
+
+- The LAN lobby now shows the PS3's local address and UDP port. Direct Connect accepts an IPv4 address and port.
+- Added an optional UPnP request for hosts. The lobby reports whether the router accepted the request.
+- Added Direct IPv4 alongside ZeroTier in the dev tool's Network tab.
+
+## 1.12.1
+
+- Moved visibility checks and lightmap neighbor checks to an SPU. The PPU takes over if the worker is unavailable or late.
+- Skipped hidden ceiling geometry and reused unchanged scenery data. Five 1080p scenes matched the full-detail reference pixel for pixel before the HUD was drawn.
+- Added the PS3 port credit to the startup screen.
+
 ## 1.12
 
 - Restored full-detail Labyrinth ceilings and pillars at all distances. Removed the extra distance fade and draw limit from 1.11.

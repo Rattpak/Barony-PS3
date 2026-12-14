@@ -27,6 +27,7 @@
 #include "platform/ps3/tiles/surface.hpp"
 #include "platform/ps3/metrics/scene_check.hpp"
 #include "platform/ps3/world_cover.hpp"
+#include "platform/ps3/spu/visibility.hpp"
 #include "platform/ps3/draw_backend.hpp"
 #include "platform/ps3/display_route.hpp"
 #include "platform/ps3/light_step.hpp"
@@ -733,17 +734,25 @@ static void loadLightmapTexture(int which, map_t& map, const view_t& camera) {
             }
         }
     } else {
-        const int xoff = MAPLAYERS * map.height;
-        const int yoff = MAPLAYERS;
+        const int stride = map.height;
+#ifdef BARONY_PS3
+        const auto* masks = barony::spu::tileMask(map, camera);
+#else
+        constexpr const unsigned char* masks = nullptr;
+#endif
         for (int y = 0; y < map.height; ++y) {
-            for (int x = 0, index = y * yoff; x < map.width; ++x, index += xoff) {
-                if (!testTileOccludes(map, index)) {
+            for (int x = 0, index = y; x < map.width; ++x, index += stride) {
+                const unsigned bits = masks ? masks[index] : 0;
+                const auto occludes = [&](int delta, unsigned bit) {
+                    return masks ? bool(bits & bit) : testTileOccludes(map, (index + delta) * MAPLAYERS);
+                };
+                if (!occludes(0, 1)) {
                     float count = 1.f;
                     vec4_t t, total = lightmapSmoothed[(y + 1) + (x + 1) * (map.height + 2)];
-                    if (!testTileOccludes(map, index + yoff)) { (void)add_vec4(&t, &total, &lightmapSmoothed[(y + 2) + (x + 1) * (map.height + 2)]); total = t; ++count; }
-                    if (!testTileOccludes(map, index + xoff)) { (void)add_vec4(&t, &total, &lightmapSmoothed[(y + 1) + (x + 2) * (map.height + 2)]); total = t; ++count; }
-                    if (!testTileOccludes(map, index - yoff)) { (void)add_vec4(&t, &total, &lightmapSmoothed[(y + 0) + (x + 1) * (map.height + 2)]); total = t; ++count; }
-                    if (!testTileOccludes(map, index - xoff)) { (void)add_vec4(&t, &total, &lightmapSmoothed[(y + 1) + (x + 0) * (map.height + 2)]); total = t; ++count; }
+                    if (!occludes(1, 2)) { (void)add_vec4(&t, &total, &lightmapSmoothed[(y + 2) + (x + 1) * (map.height + 2)]); total = t; ++count; }
+                    if (!occludes(stride, 4)) { (void)add_vec4(&t, &total, &lightmapSmoothed[(y + 1) + (x + 2) * (map.height + 2)]); total = t; ++count; }
+                    if (!occludes(-1, 8)) { (void)add_vec4(&t, &total, &lightmapSmoothed[(y + 0) + (x + 1) * (map.height + 2)]); total = t; ++count; }
+                    if (!occludes(-stride, 16)) { (void)add_vec4(&t, &total, &lightmapSmoothed[(y + 1) + (x + 0) * (map.height + 2)]); total = t; ++count; }
                     total.x = (total.x / count) * div;
                     total.y = (total.y / count) * div;
                     total.z = (total.z / count) * div;
@@ -2678,6 +2687,9 @@ void glDrawWorld(view_t* camera, int mode)
                 chunk.draw();
         }
         barony::render::cover::world.recording=false;
+        if (fov>0 && fov<=100 && camera->winh>0 && camera->winw<=2*camera->winh)
+            barony::render::roof::layer.begin(map.width,map.height,camera->x,-camera->z,camera->y,
+                reinterpret_cast<const float*>(&camera->projview));
     }
 #endif
     for (auto& chunk : chunks) {
@@ -2702,6 +2714,9 @@ void glDrawWorld(view_t* camera, int mode)
         }
     }
     
+#ifdef BARONY_PS3
+    barony::render::roof::layer.finish();
+#endif
     // draw clouds
     // do this after drawing walls/floors/etc because that way most of it can
     // fail the depth test, improving fill rate.

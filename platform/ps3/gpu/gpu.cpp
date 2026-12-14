@@ -5,6 +5,7 @@
 #include "tone.hpp"
 #include "mesh.hpp"
 #include "indexed.hpp"
+#include "world_quads.hpp"
 #include "overlay.hpp"
 #if !defined(NDEBUG) || defined(BARONY_PS3_DEVTOOL)
 #include "capture.hpp"
@@ -65,6 +66,8 @@ struct Device {
     Vertex *stream;
     Bias *biases;
     uint32_t biasOffset;
+    uint32_t quadOffset;
+    bool quadTable;
     const rsxVertexProgram *vertex, *lit;
     void *vertexCode, *litCode;
     Fragment solid, modulate, compose;
@@ -297,6 +300,17 @@ void bindMeshBase(uint32_t offset)
     device.meshBase=offset;
 }
 
+void bindStreamBase(uint32_t offset)
+{
+    auto *ctx = display.context;
+    rsxBindVertexArrayAttrib(ctx, 0, 0, offset, sizeof(Vertex),
+                            4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, 8, 0, offset + offsetof(Vertex, u),
+                            sizeof(Vertex), 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, 3, 0, offset + offsetof(Vertex, r),
+                            sizeof(Vertex), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+}
+
 void selectProgram(bool bias, bool model=false, MeshPath path=MeshPath::Standard)
 {
     auto *ctx = display.context;
@@ -314,12 +328,7 @@ void selectProgram(bool bias, bool model=false, MeshPath path=MeshPath::Standard
     }
     device.usingMesh = false;
     rsxLoadVertexProgram(ctx, bias ? device.lit : device.vertex, bias ? device.litCode : device.vertexCode);
-    rsxBindVertexArrayAttrib(ctx, 0, 0, device.vertexOffset, sizeof(Vertex),
-                            4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-    rsxBindVertexArrayAttrib(ctx, 8, 0, device.vertexOffset + offsetof(Vertex, u),
-                            sizeof(Vertex), 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-    rsxBindVertexArrayAttrib(ctx, 3, 0, device.vertexOffset + offsetof(Vertex, r),
-                            sizeof(Vertex), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+    bindStreamBase(device.vertexOffset);
     rsxBindVertexArrayAttrib(ctx, 9, 0, device.biasOffset, sizeof(Bias), bias ? 4 : 0,
                             GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     device.usingBias = bias;
@@ -571,6 +580,15 @@ bool init()
     auto *lut = static_cast<uint32_t *>(display.reserveLocal(tone.pitch, &tone.offset));
     if (!lut) return fail("scene_lut");
     for (unsigned i=0; i<tone.width; ++i) lut[i]=detail::toneEntry(i);
+    if (void *table=display.reserveLocal(detail::quads::bytes,&device.quadOffset)) {
+        if (device.quadOffset%128==0) {
+            detail::quads::write(table);
+            device.quadTable=true;
+        } else {
+            rsxFree(table);
+            display.used-=detail::quads::bytes;
+        }
+    }
     for (unsigned i = 1; i < slots; ++i) device.textures[i].next = i + 1;
     device.freeHead = 1;
     device.back = 1;
@@ -770,11 +788,12 @@ bool draw(const State &state, const Vertex *vertices, size_t count)
     return draw(state, vertices, count, nullptr);
 }
 
+template<bool quads=false>
 static bool drawBatch(const State &state, const Vertex *vertices, size_t count, const Bias *bias, bool scene)
 {
     if (!device.ready) return false;
     if (!count) return true;
-    if (!vertices || count % 3 || count > SIZE_MAX / sizeof(Vertex)) return fail("draw_range");
+    if (!vertices || count % (quads ? 4 : 3) || count > SIZE_MAX / sizeof(Vertex)) return fail("draw_range");
     if (!(state.nearDepth >= 0 && state.farDepth >= state.nearDepth && state.farDepth <= 1))
         return fail("depth_range");
     const detail::Layout layout = detail::layout(state, {0,0,targetWidth(),targetHeight()}, false);
@@ -788,12 +807,14 @@ static bool drawBatch(const State &state, const Vertex *vertices, size_t count, 
     const unsigned capacity = detail::flipState.capacity(streamSize);
     const unsigned lane = detail::flipState.first(streamSize,device.back);
     while (count) {
-        if (device.cursor == capacity && !synchronize(false)) return false;
-        // librsx emits one batch word per 256 vertices plus eleven words.
+        if (capacity-device.cursor < (quads ? 4u : 3u) && !synchronize(false)) return false;
+        // Flat draws use up to 192 batch words. Indexed draws use at most
+        // two, plus the three stream attribute bindings and their restore.
         if (!reserve(256)) return false;
         const unsigned available = capacity - device.cursor;
         const unsigned first = lane + device.cursor;
-        const unsigned chunk = count < available ? unsigned(count) : available;
+        const auto span=quads ? detail::quads::span(count,available) : detail::quads::Span{};
+        const unsigned chunk = quads ? span.vertices : count < available ? unsigned(count) : available;
         memcpy(device.stream + first, vertices, chunk * sizeof(Vertex));
         if (bias) {
             memcpy(device.biases + first, bias, chunk * sizeof(Bias));
@@ -807,15 +828,25 @@ static bool drawBatch(const State &state, const Vertex *vertices, size_t count, 
         // librsx's draw helper only clears transformed vertices.
         rsxInvalidateVertexCache(display.context);
         device.touched = true;
-        rsxDrawVertexArray(display.context, GCM_TYPE_TRIANGLES, first, chunk);
+        if constexpr (quads) {
+            // Keep the index offset aligned. Only these three attributes
+            // are enabled by the unbiased clip program. Restore the base
+            // immediately so subsequent cached binds see ordinary state.
+            bindStreamBase(device.vertexOffset+first*sizeof(Vertex));
+            rsxDrawIndexArray(display.context,GCM_TYPE_TRIANGLES,device.quadOffset,
+                              span.indices,GCM_INDEX_TYPE_16B,GCM_LOCATION_RSX);
+            bindStreamBase(device.vertexOffset);
+        } else {
+            rsxDrawVertexArray(display.context, GCM_TYPE_TRIANGLES, first, chunk);
+        }
         submitCommands();
         if (texture) texture->lastUse = FlipState::next(device.serial);
         if (device.target) device.target->lastUse = FlipState::next(device.serial);
-        device.cursor += chunk;
+        device.cursor += quads ? span.advance : chunk;
         vertices += chunk;
         count -= chunk;
         ++device.counters.draws;
-        device.counters.triangles += chunk / 3;
+        device.counters.triangles += quads ? span.indices/3 : chunk/3;
     }
     return true;
 }
@@ -828,6 +859,16 @@ bool draw(const State &state, const Vertex *vertices, size_t count, const Bias *
 bool drawScene(const State &state, const Vertex *vertices, size_t count, const Bias *bias)
 {
     return drawBatch(state,vertices,count,bias,true);
+}
+
+bool drawQuads(const State &state, const Vertex *vertices, size_t count, bool scene)
+{
+    if (device.quadTable) return drawBatch<true>(state,vertices,count,nullptr,scene);
+    if (!device.ready) return false;
+    if (count>SIZE_MAX/sizeof(Vertex) || count%4 || (!vertices && count)) return fail("draw_range");
+    return detail::quads::expand(vertices,count,[&](const Vertex *flat,unsigned n) {
+        return drawBatch(state,flat,n,nullptr,scene);
+    });
 }
 
 bool primeDepth(const State& state,const Vertex* vertices,size_t count)
@@ -1125,11 +1166,10 @@ bool present()
             if (!finishFlip()) return false;
         }
         if (device.previousHead) return fail("flip_retirement", device.previousHead, true);
-        // Busy travel samples use around 8K words per frame. Reserve a
-        // common frame plus headroom before WaitFlip, so a forced rewind
-        // doesn't usually put the PPU behind the pending display refresh.
-        // Keep the per-command GET checks for larger frames.
-        if (!reserve(flip.stream ? 12288 : 256)) return false;
+        // Rewind before WaitFlip when there is too little room for a
+        // dense frame. Per-command GET checks still cover bigger frames.
+        const unsigned headroom = detail::arena::capacity > 65536 ? 32768 : 12288;
+        if (!reserve(flip.stream ? headroom : 256)) return false;
 #ifndef NDEBUG
         const uint64_t queued = sysGetSystemTime();
 #endif

@@ -28,8 +28,13 @@
 #include "ui/GameUI.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/display_route.hpp"
+#include "platform/ps3/spu/dispatch.hpp"
+#include "platform/ps3/spu/view.h"
+#include "platform/ps3/spu/visibility.hpp"
+#include "platform/ps3/metrics/scene_check.hpp"
 #ifdef BARONY_PS3_DEBUG_PROFILE
 #include "platform/ps3/game.hpp"
+#include <sys/systime.h>
 #include <cstdio>
 #endif
 #endif
@@ -3998,7 +4003,77 @@ static inline bool testTileOccludes(const map_t& map, int index) {
 #endif
 }
 
+#ifdef BARONY_PS3
+namespace barony::spu {
+namespace {
+const map_t* activeMap;
+const view_t* activeView;
+const unsigned char* mask;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
+unsigned submitted, applied, ambiguous, late, checked, mismatches, masks;
+uint64_t prepareUs, waitUs, referenceUs;
+#endif
+bool dispatchView(map_t& level, view_t& camera, int cx, int cy, const ViewCone& cone)
+{
+    constexpr unsigned align = 15;
+    static_assert(sizeof(bool) == 1 && MAPLAYERS == 3);
+    static_assert(sizeof(ViewInput) <= 16384 && sizeof(ViewOutput) <= 16384);
+    const int w = level.width, h = level.height;
+    if (!ready() || w <= 0 || h <= 0 || w > VIEW_AXIS || h > VIEW_AXIS || w*h > VIEW_CELLS ||
+        !(std::fabs(camera.x) <= 512 && std::fabs(camera.y) <= 512 &&
+          std::fabs(cone.forwardX) <= 1 && std::fabs(cone.forwardY) <= 1 && std::fabs(cone.cutoff) <= 1))
+        return false;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
+    const auto begin = sysGetSystemTime();
+#endif
+    auto* data = ::new (input()) ViewInput;
+    for (int x=0; x<w; ++x) data->dx[x] = real_t(x) + 0.5 - camera.x;
+    for (int y=0; y<h; ++y) data->dy[y] = real_t(y) + 0.5 - camera.y;
+    // Reuse the same immutable snapshot for lightmap neighbors while the
+    // worker runs. Doors and destructible tiles can change on the next tick.
+    const unsigned padded = (w*h + align) & ~align;
+    static_assert(VIEW_RAW + 12*VIEW_TILE_LIMIT <= inputBytes && VIEW_RAW + VIEW_TILE_LIMIT <= outputBytes);
+    const bool raw = padded <= VIEW_TILE_LIMIT;
+    if (raw) {
+        auto* snapshot = static_cast<unsigned char*>(input()) + VIEW_RAW;
+        std::memcpy(snapshot, level.tiles, w*h*12);
+    } else for (int i=0; i<w*h; ++i) {
+        const auto* t = level.tiles + MAPLAYERS*i;
+        data->blocked[i] = (t[0]!=0) & (t[1]!=0) & (t[2]!=0) &
+            (t[0]!=TRANSPARENT_TILE) & (t[1]!=TRANSPARENT_TILE) & (t[2]!=TRANSPARENT_TILE);
+    }
+    const ViewParams p{w, h, cx, cy, cone.forwardX, cone.forwardY, cone.cutoff,
+                       raw ? w*h : 0, TRANSPARENT_TILE};
+    const unsigned src = offsetof(ViewInput,blocked) + (raw ? 0 : padded);
+    const unsigned dst = (offsetof(ViewOutput,visible) + w*h + align) & ~align;
+    if (!submit(1, src, dst, &p, sizeof p)) return false;
+    activeView = &camera;
+    activeMap = &level;
+    mask = raw ? nullptr : data->blocked;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
+    prepareUs += sysGetSystemTime() - begin;
+    ++submitted;
+#endif
+    return true;
+}
+}
+
+const unsigned char* tileMask(const map_t& level, const view_t& camera)
+{
+    if (activeMap != &level || activeView != &camera) return nullptr;
+    if (mask) return nullptr; // large map, only visibility runs on SPU
+    if (!maskReady()) return nullptr;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
+    ++masks;
+#endif
+    return static_cast<const unsigned char*>(output()) + VIEW_RAW;
+}
+}
+
+static void cullView(map_t& map, view_t& camera, bool offload)
+#else
 void occlusionCulling(map_t& map, view_t& camera)
+#endif
 {
 	// cvars
 #ifndef EDITOR
@@ -4029,11 +4104,14 @@ void occlusionCulling(map_t& map, view_t& camera)
 		}
 	}
 
-    // clear vismap
-    memset(camera.vismap, 0, sizeof(bool) * size);
 #ifdef BARONY_PS3
     const int w = map.width, h = map.height;
     const ViewCone cone(camera);
+    if (offload && barony::spu::dispatchView(map, camera, camx, camy, cone)) return;
+#endif
+    // clear vismap
+    memset(camera.vismap, 0, sizeof(bool) * size);
+#ifdef BARONY_PS3
     // Cache opacity only for this pass. Doors and destructible tiles may
     // change between calls, even when the camera has not moved.
     enum : unsigned char { Unknown = 0, Blocked = 1, Clear = 2, Direct = 4, Queued = 8 };
@@ -4319,6 +4397,77 @@ void occlusionCulling(map_t& map, view_t& camera)
 	memcpy(camera.vismap, vmap, size);
 #endif
 }
+
+#ifdef BARONY_PS3
+void occlusionCulling(map_t& map, view_t& camera) { cullView(map, camera, false); }
+
+namespace barony::spu {
+void beginVisibility(map_t& level, view_t& camera) { cullView(level, camera, true); }
+
+void finishVisibility(map_t& level, view_t& camera)
+{
+    if (activeMap != &level || activeView != &camera) return;
+    activeView = nullptr;
+    activeMap = nullptr;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
+    const auto begin = sysGetSystemTime();
+#endif
+    const bool complete = finish(100);
+    const auto* out = static_cast<const ViewOutput*>(output());
+    bool use = complete && out->ambiguous <= VIEW_TIES;
+    if (use && out->ambiguous) {
+        const ViewCone cone(camera);
+        for (unsigned i=0; i<out->ambiguous; ++i) {
+            const auto tie = out->ties[i];
+            if (cone.behind(camera, real_t(tie>>16) + 0.5, real_t((tie>>8)&255) + 0.5)
+                    == bool(tie&1)) { use = false; break; }
+        }
+    }
+    const unsigned size = level.width * level.height;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
+    waitUs += sysGetSystemTime() - begin;
+    if (!complete) ++late;
+    else if (!use) ++ambiguous;
+    // Also compare the inputs to both scene captures. Sharing an incorrect
+    // vismap would otherwise make an RGB comparison pass spuriously.
+    if (use && (submitted <= 4 || submitted%120 == 0 || scene_check::request >= 0)) {
+        const auto t = sysGetSystemTime();
+        occlusionCulling(level, camera);
+        referenceUs += sysGetSystemTime() - t;
+        ++checked;
+        const auto* tiles = mask ? mask : static_cast<const unsigned char*>(output()) + VIEW_RAW;
+        bool match = !std::memcmp(camera.vismap, out->visible, size);
+        const auto blocked = [&](unsigned i) {
+            return unsigned(i >= size || testTileOccludes(level, i*MAPLAYERS));
+        };
+        for (unsigned i=0; match && i<size; ++i) {
+            unsigned expected = blocked(i);
+            if (!mask) expected |= (blocked(i+1)<<1) | (blocked(i+level.height)<<2) |
+                (blocked(i-1)<<3) | (blocked(i-level.height)<<4);
+            match = tiles[i] == expected;
+        }
+        if (!match) {
+            ++mismatches;
+            scene_check::failed = true;
+            use = false;
+        }
+    }
+    if (use) ++applied;
+    if (submitted == 1 || submitted%300 == 0 || scene_check::request >= 0 || mismatches) {
+        char line[256];
+        std::snprintf(line, sizeof line,
+            "BNY_VIEW jobs=%u used=%u late=%u boundary=%u checks=%u bad=%u prep_us=%u wait_us=%u ppu_us=%u map=%ux%u pair=%d applied=%u masks=%u\n",
+            submitted, applied, late, ambiguous, checked, mismatches, unsigned(prepareUs/submitted),
+            unsigned(waitUs/submitted), unsigned(referenceUs/std::max(1u,checked)), level.width, level.height,
+            scene_check::request, unsigned(use), masks);
+        platform::log(line);
+    }
+#endif
+    if (use) std::memcpy(camera.vismap, out->visible, size);
+    else occlusionCulling(level, camera);
+}
+}
+#endif
 
 float foverflow() {
 	float f = 1e10;

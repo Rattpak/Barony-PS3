@@ -31,6 +31,12 @@ for build in "${builds[@]}"; do
     "$out/$build" | tee "$out/$build.log"
     g++ "${flags[@]}" "${mode[@]}" "$src/render_tests/world_cover.cpp" -o "$out/cover-$build"
     "$out/cover-$build"
+    for check in roof_grid roof_cover roof_models voxel_cache; do
+        g++ "${flags[@]}" "${mode[@]}" "$src/render_tests/$check.cpp" -o "$out/$check-$build"
+        "$out/$check-$build"
+    done
+    g++ "${flags[@]}" "${mode[@]}" -frounding-math "$src/render_tests/spu_visibility.cpp" -o "$out/view-$build"
+    "$out/view-$build"
 done
 cmp "$out/sanitized.log" "$out/optimized.log"
 python3 -B "$src/render_tests/light.py"

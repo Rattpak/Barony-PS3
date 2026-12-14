@@ -1,4 +1,5 @@
 #include "game.hpp"
+#include "spu/dispatch.hpp"
 #ifdef BARONY_PS3_DEVTOOL
 #include "dev/bridge.hpp"
 #endif
@@ -507,6 +508,12 @@ int run(int argc,char** argv) {
 #endif
         content::Result result;
         if(found && !failed && prepareContent(verify,result)) {
+#ifndef BARONY_VALIDATOR
+            if (!validationOnly) {
+                const bool online = spu::start();
+                log(online ? "BNY_SPU online=1\n" : "BNY_SPU online=0\n");
+            }
+#endif
 #ifdef BARONY_VALIDATOR
             code=validationOnly?0:1;
 #elif defined(BARONY_NATIVE_GAME)
@@ -538,6 +545,9 @@ int run(int argc,char** argv) {
         storage::setWaitPump(nullptr);
 #endif
     }
+#ifndef BARONY_VALIDATOR
+    spu::stop();
+#endif
     metrics::finish();
 #if defined(BARONY_RUN) && defined(BARONY_PS3_DEBUG_PROFILE)
     if(deferredLan) milestone("capture",gpu::saveDeferred("/app_home/lan_floor.ppm"),"lan_floor");

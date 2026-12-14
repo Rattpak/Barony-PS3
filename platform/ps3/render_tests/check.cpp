@@ -10,6 +10,7 @@
 #include <limits>
 #ifdef BARONY_TEST_WORLD_CHUNKS
 #include "../world_corners.hpp"
+#include "../world_cover.hpp"
 #include "../metrics/scene_check.hpp"
 #include <cassert>
 #include <chrono>

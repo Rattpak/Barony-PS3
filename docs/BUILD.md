@@ -27,9 +27,10 @@ JOBS=4 bash tools/ps3/game-build.sh Release
 
 ## Output and troubleshooting
 
-The main output is `out/ps3/build/Release/barony.elf`, a stripped PowerPC executable. The same directory contains the unstripped `barony_ppu` and `barony.map` for development. The build stops before packaging, signing or installation. An ELF alone cannot be installed from the XMB.
+The main output is `out/ps3/build/Release/barony.elf`, a stripped PowerPC executable. CMake builds the visibility worker with `spu-gcc` and embeds it in the executable. The same directory contains the unstripped `barony_ppu` and `barony.map` for development. The build stops before packaging, signing or installation. An ELF alone cannot be installed from the XMB.
 
 - If the build reports that `src/Config.hpp` shadows the target configuration, move the old generated file out of the source directory. CMake writes the correct one under the build directory.
+- If the worker fails to build, check that the PS3DEV installation includes `spu/bin/spu-gcc`, `spu/bin/spu-strip` and `spu/lib/libsputhread.a`.
 - For a constructor-order or import check failure, confirm the toolchain version and the PSL1GHT revision. Those checks depend on the pinned libraries.
 - If the compiler runs short of memory, lower `JOBS`. Reuse the same build directory to resume.
 - The optional `Debug` configuration is intended for development and expects additional test infrastructure. Use `Release` for standalone data path selection.
@@ -69,7 +70,14 @@ python3 -B platform/ps3/metrics/test_death.py
 python3 -B platform/ps3/metrics/test_cadence.py
 ~~~
 
-With the PS3 toolchain installed, run `bash tools/ps3/validation/test-storage.sh out/ps3/test-storage` to test save recovery, death and restart with simulated storage. It also links the PS3 test programs locally.
+With the PS3 toolchain installed, run the following checks for LAN and UPnP behavior, GPU command generation, visibility and save recovery. The network tests use simulated sockets and router responses.
+
+~~~bash
+bash tools/ps3/validation/test-lan.sh out/ps3/test-lan
+bash platform/ps3/gpu/tests/build.sh out/ps3/test-gpu
+bash platform/ps3/render_tests/test.sh out/ps3/test-render
+bash tools/ps3/validation/test-storage.sh out/ps3/test-storage
+~~~
 
 See [Preparing your own data](PLAY.md) to build the separate Python utility and check your local installation.
 

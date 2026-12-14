@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 import re
 import secrets
+import socket
 import threading
 import time
 import webbrowser
 
 import capture
 from bridge import Bridge, COMMANDS, RANGES, CHEATS, live
-from relay import Relay, RelayError
+from relay import GAME_PORT, Relay, RelayError
 
 HTTP = ("127.0.0.1", 57170)
 ASSETS = {"index.html": "text/html", "dashboard.css": "text/css", "dashboard.js": "text/javascript"}
@@ -104,10 +105,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(409, {"error": "The relay is disabled in simulation."})
             if msg == {"action": "stop"}:
                 return self.respond(200, self.server.relay.stop())
-            if not isinstance(msg, dict) or set(msg) != {"action", "host"} or msg["action"] != "start":
-                return self.respond(400, {"error": "Expected a host to start the relay or a stop request."})
+            if (not isinstance(msg, dict) or msg.get("action") != "start" or
+                    set(msg) not in ({"action", "host"}, {"action", "host", "mode", "port"})):
+                return self.respond(400, {"error": "Expected an IPv4 relay target or a stop request."})
             try:
-                state = self.server.relay.start(msg["host"])
+                # Older tabs only send a host, always on the original ZeroTier route.
+                state = self.server.relay.start(msg["host"], msg.get("mode", "zerotier"),
+                                                msg.get("port", GAME_PORT))
             except RelayError as exc:
                 return self.respond(400, {"error": str(exc)})
             return self.respond(200, state)
@@ -146,8 +150,19 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200, data, "image/png")
 
 
+class DashboardServer(ThreadingHTTPServer):
+    # Windows can otherwise share the HTTP listener between two independent
+    # dashboards even though only one of them receives the PS3 packets.
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        allow_reuse_address = False
+
+        def server_bind(self):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
+
 def server(bridge, port=HTTP[1]):
-    http = ThreadingHTTPServer((HTTP[0], port), Handler)
+    http = DashboardServer((HTTP[0], port), Handler)
     http.authority = f"{HTTP[0]}:{http.server_port}"
     http.token = secrets.token_hex(24)
     http.bridge = bridge

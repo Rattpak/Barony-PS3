@@ -71,6 +71,45 @@ Vec mul(const Values& m,const Vec& v) {
 }
 Vec value(const Values& a){return {a[0],a[1],a[2],a[3]};}
 
+// Adjacent chunks and the depth pass share tile corners. Only exact
+// X/Y/Z references are safe to reuse across draws, and only while every
+// bit of both matrices is unchanged. Lighting and UVs stay draw-local.
+struct WorldClips {
+    static constexpr unsigned slots=512;
+    Values view,proj;
+    uint16_t tags[slots];
+    Vec clips[slots];
+    void begin(const Values* u) {
+        if(std::memcmp(&view,&u[View],sizeof view) || std::memcmp(&proj,&u[Proj],sizeof proj)) {
+            view=u[View];
+            proj=u[Proj];
+            std::memset(tags,0,sizeof tags);
+        }
+    }
+    Vec get(unsigned ref,const unsigned char* xyz) {
+        const unsigned height=ref&corners::grid;
+        const unsigned x=ref&(corners::gridSide-1);
+        const unsigned z=(ref>>corners::gridBits)&(corners::gridSide-1);
+        const unsigned slot=(2*(x+17*z)+(height==corners::upper))&(slots-1);
+        const bool exact=height && height!=corners::grid;
+        if(exact && tags[slot]==ref) {
+#ifdef BARONY_TEST_WORLD_CHUNKS
+            ++corners::clipHits;
+#endif
+            return clips[slot];
+        }
+        Vec pos;
+        std::memcpy(pos.data(),xyz,12);
+        pos[3]=1;
+        const auto clip=mul(proj,mul(view,pos));
+        if(exact) {
+            tags[slot]=uint16_t(ref);
+            clips[slot]=clip;
+        }
+        return clip;
+    }
+} worldClips{};
+
 // Share only object-space bounds between rendering and picking. Evaluate
 // camera, transforms, depth, dither and entity identity on every submission.
 struct PickBox {
@@ -238,6 +277,7 @@ struct GridLighting {
     }
     const Vec* sample(unsigned ref) {
         if(!light || !(ref&corners::grid)) return nullptr;
+        ref&=~corners::grid; // lightmap samples are independent of height
         const unsigned x=ref&(corners::gridSide-1);
         const unsigned z=(ref>>corners::gridBits)&(corners::gridSide-1);
         if(x>=unsigned(light->w) || z>=unsigned(light->h)) return nullptr;
@@ -442,14 +482,44 @@ struct Batch {
         return {{clip[0],clip[1],clip[2],clip[3],uv[0],uv[1],rgb[0],rgb[1],rgb[2],rgb[3]},
                 {offset[0],offset[1],offset[2],offset[3]}};
     }
-    // The ordinary opaque dungeon path needs neither animated atlas lookups
-    // nor a second bias stream. Keep both matrix multiplies and the final
-    // Add, including its signed-zero behavior, in convert() order.
-    void plainWorld(const uint16_t* refs,unsigned end,GridLighting& grid) {
+    // The depth-only draw has no texture, alpha test or color writes.
+    // Preserve every triangle and all four clip components, including
+    // points crossing the eye plane, but skip the fragment attributes.
+    void depthWorld(const uint16_t* refs,unsigned end) {
+        worldClips.begin(u);
         for(unsigned base=0;base<end && ok;base+=corners::batch) {
             const unsigned n=std::min(end-base,corners::batch);
             for(unsigned j=0;j<n;++j) {
                 const unsigned i=base+j,prior=refs[i];
+                if(prior<j) {
+                    vertices[j]=vertices[prior];
+                } else {
+                    const auto clip=worldClips.get(prior,source.pos.bytes+i*12);
+                    vertices[j]={clip[0],clip[1],clip[2],clip[3],0,0,1,1,1,1};
+                }
+            }
+            count=n;
+#ifdef BARONY_TEST_WORLD_CHUNKS
+            corners::depthVertices+=n;
+#endif
+            flush();
+        }
+    }
+    // The ordinary opaque dungeon path needs neither animated atlas lookups
+    // nor a second bias stream. Keep both matrix multiplies and the final
+    // Add, including its signed-zero behavior, in convert() order.
+    template<bool white,bool quads=false>
+    void plainWorld(const uint16_t* refs,unsigned end,GridLighting& grid) {
+        worldClips.begin(u);
+        constexpr unsigned batch=quads ? corners::batch/6*4 : corners::batch;
+        if constexpr(quads) end=end/6*4;
+        for(unsigned base=0;base<end && ok;base+=batch) {
+            const unsigned n=std::min(end-base,batch);
+            for(unsigned j=0;j<n;++j) {
+                const unsigned r=base+j,prior=refs[r];
+                // ABC, ACD becomes ABCD. The indexed RSX draw reconstructs
+                // both source triangles in their original order.
+                const unsigned i=quads ? (r/4)*6+((r&3)==3 ? 5 : r&3) : r;
                 auto& v=vertices[j];
                 if(prior<j) {
                     v=vertices[prior];
@@ -457,11 +527,9 @@ struct Batch {
                     ++corners::hits;
 #endif
                 } else if(const auto* scale=grid.sample(prior)) {
-                    Vec pos, rgb;
-                    std::memcpy(pos.data(),source.pos.bytes+i*12,12);
-                    std::memcpy(rgb.data(),source.rgb.bytes+i*12,12);
-                    pos[3]=rgb[3]=1;
-                    const auto clip=mul(u[Proj],mul(u[View],pos));
+                    const auto clip=worldClips.get(prior,source.pos.bytes+i*12);
+                    Vec rgb={1,1,1,1};
+                    if constexpr(!white) std::memcpy(rgb.data(),source.rgb.bytes+i*12,12);
                     v.x=clip[0]; v.y=clip[1]; v.z=clip[2]; v.w=clip[3];
                     for(unsigned k=0;k<4;++k) {
                         rgb[k]*=(*scale)[k];
@@ -479,18 +547,35 @@ struct Batch {
                 std::memcpy(uv,source.uv.bytes+i*sizeof(uv),sizeof(uv));
                 v.u=uv[0]; v.v=uv[1];
             }
-            count=n;
-            flush();
+            if constexpr(quads) {
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(__PPU__)
+                corners::hits+=n/2;
+#endif
+                ok=gpu::drawQuads(state,vertices,n,scene);
+            } else {
+                count=n;
+                flush();
+            }
         }
     }
     void indexedWorld(const uint16_t* refs,unsigned end) {
-        // References are relative to this flush. A corner is transformed
-        // on its first use in every batch, even if the VAO is unchanged.
+        // References to earlier vertices are relative to this flush.
+        if(cover::world.recording && !scene_check::reference) {
+            if(canPrimeDepth()) depthWorld(refs,end);
+            return;
+        }
         const bool flip=texture && texture->target;
         GridLighting grid(light,u);
         if(!scene_check::reference && grid.light && !compose && !p.dithered &&
-           !flip && u[FogDistance][0]<=0 && source.plan->plainUVs(source.uv.bytes,source.uv.version))
-            return plainWorld(refs,end,grid);
+           !flip && u[FogDistance][0]<=0 && source.plan->plainUVs(source.uv.bytes,source.uv.version)) {
+            if(source.plan->quads(source.uv.bytes,source.uv.version)) {
+                auto* packed=source.plan->quadRefs();
+                if(source.plan->allWhite()) return plainWorld<true,true>(packed,end,grid);
+                return plainWorld<false,true>(packed,end,grid);
+            }
+            if(source.plan->allWhite()) return plainWorld<true>(refs,end,grid);
+            return plainWorld<false>(refs,end,grid);
+        }
         for(unsigned base=0;base<end && ok;base+=corners::batch) {
             const unsigned n=std::min(end-base,corners::batch);
             for(unsigned j=0;j<n;++j) {
@@ -558,12 +643,15 @@ struct Batch {
         for(unsigned i=first;i+2<end && ok;i+=3)
             triangle(point(i),point(i+1),point(i+2));
     }
+    bool canPrimeDepth() const {
+        return p.kind==Pipeline::World && !p.dithered && !state.blend && !state.alphaTest &&
+            state.depthWrite && cover::world.eligible(state);
+    }
     void flush(){
         if(count && ok) {
             const auto* bias=compose ? biases : nullptr;
             if(cover::world.recording) {
-                if(p.kind==Pipeline::World && !p.dithered && !state.blend && !state.alphaTest &&
-                   state.depthWrite && cover::world.eligible(state)) {
+                if(canPrimeDepth()) {
                     ok=gpu::primeDepth(state,vertices,count);
                     if(ok) cover::world.record(state,vertices,unsigned(count));
                 }
@@ -799,6 +887,8 @@ void submit(GLenum mode, GLint first, GLsizei count) {
         if(corners::enabled && !pick && b.p.kind==Pipeline::World &&
            b.source.pos.n==3 && b.source.uv.n==2 && b.source.rgb.n==3) {
             b.world(first,end);
+            if(roof::layer.recording && !first && b.ok && !b.p.dithered)
+                roof::layer.record(b.state,b.source.pos.bytes,end,b.source.pos.version,ctx.array);
             break;
         }
         for(unsigned i=first;i+2<end && b.ok;i+=3)

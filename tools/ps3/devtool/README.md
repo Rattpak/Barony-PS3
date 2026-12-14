@@ -1,6 +1,6 @@
 # Barony PS3 developer console
 
-For live stats, screenshots and commands, [build with the developer console enabled](../../../docs/BUILD.md#optional-developer-console). The default build leaves it off. The [Network tab](#join-a-friends-pc-game-over-zerotier) only needs Direct Connect on the PS3.
+For live stats, screenshots and commands, [build with the developer console enabled](../../../docs/BUILD.md#optional-developer-console). The default build leaves it off. The Network tab works with Direct Connect on either build. Choose [Direct IPv4](#join-a-ps3-or-pc-host-by-ipv4) or [ZeroTier](#join-a-friends-pc-game-over-zerotier).
 
 Double-click **Barony Dev Tool.cmd** on Windows. Leave its console open
 while you play. It launches a dashboard in your browser and waits for
@@ -22,19 +22,41 @@ python -B -m unittest discover -s tools/ps3/devtool -v
 
 The demo displays a **Simulation** badge and generates telemetry in memory. Commands produce simulated replies without changing gameplay. The game relay is disabled. The demo and live server share one HTTP port, so stop one before starting the other. The tests use in-memory messages and ephemeral loopback sockets.
 
+## Join a PS3 or PC host by IPv4
+
+Your PS3 can stay offline at `10.1.1.2`. Leave its dedicated Ethernet adapter on your Windows PC at `10.1.1.1`. The PC reaches the host over a second network connection. Use matching Barony v5.0.2 games. A PS3 host needs a port build that supports the console's own LAN address.
+
+1. On a PS3 running 1.12.2, your friend can set **Settings → Online → LAN → Port** (default UDP **57165**) and optionally enable **Request UPnP**. Confirm the settings, select **Host LAN Party** and stay in the lobby. On a compatible PC, use the LAN host option.
+2. For internet play, the host's router must map a UDP port to that device's LAN IPv4 and game port. If no automatic mapping is active, the router owner can forward one UDP port manually. For example, external UDP `58000` can map to `192.168.1.42:57165` on the host's network. Use the actual device address. The host shares the router's public IPv4 and external UDP port with you privately. On the same LAN, use the device's local IPv4 and game port directly.
+3. In **Network** choose **Direct IPv4**. Enter the address and UDP port from step 2, or paste both as `IP:port` into **Host IPv4**. Select **Start relay**. Wait for **Waiting for PS3**.
+4. On your console choose **Direct Connect** and join **10.1.1.1:57165**. This address stays fixed even when the external port is different. The host can start when you appear in the lobby.
+5. Leave the PC tool running while playing. After you leave the game, select **Stop relay**. Have the host remove any temporary manual forwarding rule.
+
+Only forward the game port. Keep the development interface and dashboard private. The joiner's PC needs no inbound port forwarding. If the host's ISP uses carrier-grade NAT, a router rule alone may be insufficient. The ZeroTier PC-host option below can avoid that requirement.
+
+### PS3 hosting and joining
+
+The lobby displays the console's local address and port. **L2** toggles privacy for both the local address and the WAN address. Use the local address on the same home network. For an internet game, share the **WAN** address and port with the joining player. The game uses the LAN protocol, with no password or online matchmaking. Only share with trusted friends.
+
+**Request UPnP** starts off each time the game boots. When enabled it requests a temporary UDP mapping on the host's router, renews it during the game and requests removal at the end. **UPnP active** means the router confirmed the mapping. Some routers omit their WAN address. **UPnP unavailable** means automatic setup failed. Use a manual UDP rule or a PC host on ZeroTier. **UPnP port in use** means another mapping exists. Choose a different host port. **Upstream NAT** means the router reports a non-public address and the first mapping may be insufficient. No router request runs on the dedicated PS3 at `10.1.1.2`.
+
+A PS3 with an internet route can join directly. In **Lobby Browser**, press **Square** to enter the host's numeric IPv4 address and port. Press **Up** to select an existing address, **Cross** to edit, **L1** to clear and **Start** to accept. Select **Connect**. Your offline PS3 uses the same screen with the PC relay address in step 4.
+
 ## Join a friend's PC game over ZeroTier
 
 Use **Network** on the Windows PC connected to your PS3. Your friend runs Barony on their PC. The relay PC only needs the dev tool and ZeroTier. No PS3 update is needed for a build with Direct Connect.
 
 1. Put both PCs on the same private ZeroTier network and IPv4 subnet. Ask for your friend's **ZeroTier IPv4 address**.
 2. Have your friend open **Host LAN Game** in Barony v5.0.2 on UDP port **57165** and stay in the lobby.
-3. On your PC open **Network**, enter their address without a port and select **Start relay**. Wait for **Waiting for PS3**.
+3. On your PC open **Network**, select **ZeroTier**, enter the host's ZeroTier IPv4, leave the UDP port at `57165` and select **Start relay**. Wait for **Waiting for PS3**.
 4. On PS3 use **Direct Connect** to join **10.1.1.1:57165**. Once your character appears in the lobby, the host can start the game.
 5. Keep the PC tool running while playing. You can use **Console** or close the browser tab. After leaving the game, choose **Stop relay**. Stopping the relay during co-op disconnects the PS3 from the host.
 
-**Waiting for PS3** means no recent game traffic from the console. Check the join address and port. **Waiting for host** after joining means the PS3 sent a request and the tool has yet to receive a Barony reply. Check the friend's address, version and LAN lobby, then retry Direct Connect. The tool never resends a join automatically. **Two-way traffic** reports recent packets in both directions. The lobby itself confirms whether Barony accepted the player.
+## Relay status and limits
 
-The relay starts off. On Start it checks the Windows routes, binds the PS3 side to `10.1.1.1:57165` and uses the selected ZeroTier interface for one host on port 57165. A local Barony LAN host can occupy the same port. Stop that host before using the relay. Telemetry, console commands and screenshots stay on the dedicated link. The tool changes no routes, adapters or firewall rules. It keeps the address and counters in memory until the tool exits.
+**Waiting for PS3** means no recent game traffic from the console. Check the join address and port. **Waiting for host** after joining means the PS3 sent a request and the tool has yet to receive a Barony reply. Check the friend's address, UDP mapping, version and LAN lobby, then retry Direct Connect. The tool never resends a join automatically. **Two-way traffic** reports recent packets in both directions. The lobby itself confirms whether Barony accepted the player.
+
+The relay starts off. On Start it checks the Windows routes, binds the PS3 side to `10.1.1.1:57165` and uses the selected outgoing adapter for one host. Allowed remote UDP ports are 1024–65535, excluding 57168, 57169, 57170 and 57172. A local Barony LAN host can occupy the same port. Stop that host before using the relay. Telemetry, console commands and screenshots stay on the dedicated link. The tool changes no routes, adapters or firewall rules. It keeps the address and counters in memory until the tool exits.
 
 ## Live connection
 

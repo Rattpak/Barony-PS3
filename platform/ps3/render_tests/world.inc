@@ -83,6 +83,7 @@ void worldCorners() {
         glUniform1f(p.uniform("uFogDistance"),mode==Fogged?1400:0);
         cache::hits=0;
         cache::direct=0;
+        record::indexedQuads=0;
         std::vector<unsigned> times[3];
         unsigned reused[3]{};
         const unsigned frames=std::getenv("BENCHMARK_CORNERS")?80:10;
@@ -116,6 +117,7 @@ void worldCorners() {
         }
         CHECK(reused[1]>frames*vertices/2 && reused[2]>=reused[1]);
         CHECK((cache::direct>0)==(mode==Plain));
+        CHECK((record::indexedQuads>0)==(mode==Plain));
         CHECK(cache::bytes==vertices*2 && cache::builds==chunks.size());
         std::fprintf(stderr,"PASS world fog=%d vertices=%u reused=%u indexed=%u bytes=%u direct=%u\n",
             mode==Fogged,frames*vertices,reused[1],reused[2],cache::bytes,cache::direct);
@@ -124,6 +126,107 @@ void worldCorners() {
             std::fprintf(stderr,"World median us baseline=%u hash=%u indexed=%u\n",
                          times[0][frames/2],times[1][frames/2],times[2][frames/2]);
         }
+    }
+    // Compare both passes with the reference, including changed matrices,
+    // positions crossing the eye plane and collisions in the clip cache.
+    {
+        namespace occl=barony::render::cover;
+        cache::enabled=cache::indexed=true;
+        cache::clipHits=cache::depthVertices=0;
+        glEnable(GL_DEPTH_TEST);
+        const auto draws=[&](bool depth,bool reference) {
+            occl::world.reset(depth);
+            record::draws.clear();
+            barony::scene_check::reference=reference;
+            for(auto& c:chunks) if(c.indices) {
+                glBindVertexArray(c.vao);
+                submit(c.indices);
+            }
+            CHECK(!record::draws.empty());
+        };
+        Mat view=identity,proj=identity;
+        proj[11]=-1; proj[15]=0;
+        view[8]=.7132f; view[10]=.612f; view[14]=-180;
+        for(unsigned frame=0;frame<6;++frame) {
+            if(frame%2) view[12]-=.125f;
+            else proj[9]+=.049f;
+            matrix(p,"uView",view);
+            matrix(p,"uProj",proj);
+            const auto before=cache::clipHits;
+            draws(true,true);
+            CHECK(cache::clipHits==before);
+            const auto baseline=record::draws;
+            draws(true,false);
+            CHECK(cache::clipHits>before && cache::depthVertices==vertices*(frame+1));
+            CHECK(baseline.size()==record::draws.size());
+            for(size_t i=0;i<baseline.size();++i) {
+                const auto& a=baseline[i].vertices;
+                const auto& b=record::draws[i].vertices;
+                CHECK(a.size()==b.size());
+                for(size_t j=0;j<a.size();++j)
+                    CHECK(!std::memcmp(&a[j],&b[j],4*sizeof(float)));
+            }
+            draws(false,true);
+            const auto original=record::draws;
+            draws(false,false);
+            compare(original,record::draws);
+        }
+        CHECK(cache::clipHits>0);
+        std::fprintf(stderr,"PASS world prepass XYZW vertices=%u shared clips=%u\n",
+                     cache::depthVertices,cache::clipHits);
+        // Two heights alias the same X/Z and two different X/Z positions
+        // map to the same cache slot. A nonstandard Y must always miss.
+        const auto id=mesh({32,16,64,576,16,32,32,-16,64,
+                            32,48,64,32,0,64,32,16,64},
+                           {0,0,0,1,1,0,0,1,1,1,1,0});
+        attr(2,3,{1,1,1,.3f,1,1,1,1,1,1,1,1,0,0,0,.7f,.1f,.8f});
+        for(unsigned frame=0;frame<4;++frame) {
+            view[0]=frame%2 ? -.0f : .0f;
+            matrix(p,"uView",view);
+            record::draws.clear();
+            barony::scene_check::reference=true;
+            submit(6);
+            const auto original=record::draws;
+            record::draws.clear();
+            barony::scene_check::reference=false;
+            submit(6);
+            compare(original,record::draws);
+        }
+        glDeleteVertexArrays(1,&id);
+        glDisable(GL_DEPTH_TEST);
+    }
+    // A single differing component at the end of a second batch rules
+    // out sharing, even if only a UV buffer was replaced.
+    {
+        std::vector<float> pos,uv,rgb;
+        for(unsigned i=0;i<65;++i) {
+            pos.insert(pos.end(),{32,16,64,64,16,64,64,16,96,32,16,64,64,16,96,32,16,96});
+            uv.insert(uv.end(),{0,0,1,0,1,1,0,0,1,1,0,1});
+            rgb.insert(rgb.end(),18,1.f);
+        }
+        const auto vao=mesh(pos,uv);
+        attr(2,3,rgb);
+        const auto verify=[&](unsigned expected) {
+            record::draws.clear();
+            record::indexedQuads=0;
+            barony::scene_check::reference=true;
+            submit(390);
+            CHECK(!record::indexedQuads);
+            const auto original=record::draws;
+            barony::scene_check::reference=false;
+            record::draws.clear();
+            submit(390);
+            CHECK(record::indexedQuads==expected);
+            compare(original,record::draws);
+        };
+        verify(65);
+        uv[2*387]=.5f; attr(1,2,uv); verify(0);
+        uv[2*387]=0; attr(1,2,uv); verify(65);
+        rgb[3*388+1]=.2f; attr(2,3,rgb); verify(0);
+        rgb[3*388+1]=1; attr(2,3,rgb); verify(65);
+        pos[3*387]=33; attr(0,3,pos); verify(0);
+        pos[3*387]=32; attr(0,3,pos); verify(65);
+        glDeleteVertexArrays(1,&vao);
     }
     CHECK(atlas::animations.add(1,cells,9));
     // Rebind UVs on a single plan, changing from static to animated and

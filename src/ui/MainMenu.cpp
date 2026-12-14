@@ -36,6 +36,8 @@
 #include "../scrolls.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/storage/startup.hpp"
+#include "platform/ps3/net/session.hpp"
+#include "platform/ps3/net/mapping.hpp"
 #endif
 
 #include <cassert>
@@ -679,6 +681,9 @@ namespace MainMenu {
 		bool cheats_enabled = false;
 		bool skipintro = true;
 		int port_number = DEFAULT_PORT;
+#ifdef BARONY_PS3
+		bool request_mapping = false;
+#endif
 		bool show_lobby_code = true;
 		std::vector<int> lobby_filter_settings;
 		inline int save(); // non-zero if video needs restart
@@ -3040,7 +3045,12 @@ namespace MainMenu {
 		}
 	    sendSvFlagsOverNet();
 		::skipintro = skipintro;
+#ifdef BARONY_PS3
+		::portnumber = barony_lan_port(port_number) ? (Uint16)port_number : DEFAULT_PORT;
+		barony::mapping::enabled = request_mapping;
+#else
 		::portnumber = (Uint16)port_number ? (Uint16)port_number : DEFAULT_PORT;
+#endif
 		hidden_roomcode = !show_lobby_code;
 		for ( int i = 0; i < MAX_LOBBY_FILTERS_SAVED; ++i )
 		{
@@ -3152,6 +3162,9 @@ namespace MainMenu {
 		settings.cheats_enabled = svFlags & SV_FLAG_CHEATS;
 		settings.skipintro = true;
 		settings.port_number = ::portnumber;
+#ifdef BARONY_PS3
+		settings.request_mapping = barony::mapping::enabled;
+#endif
 		settings.show_lobby_code = !hidden_roomcode;
 		for ( int i = 0; i < MAX_LOBBY_FILTERS_SAVED; ++i )
 		{
@@ -7627,7 +7640,19 @@ bind_failed:
 		y += settingsAddField(*settings_subwindow, y, "port_number", Language::get(5246),
 			port_desc, buf, [](Field& field) {
 				auto oldPort = allSettings.port_number;
+#ifdef BARONY_PS3
+				const auto selected = barony::session::portNumber(field.getText());
+				if (!selected) {
+					char previous[16];
+					snprintf(previous, sizeof(previous), "%d", oldPort);
+					field.setText(previous);
+					soundError();
+					return;
+				}
+				allSettings.port_number = selected;
+#else
 				allSettings.port_number = (Uint16)strtol(field.getText(), nullptr, 10);
+#endif
 				if ( oldPort != allSettings.port_number )
 				{
 					if ( auto parent = field.getParent() )
@@ -7639,8 +7664,13 @@ bind_failed:
 					}
 				}
 			});
+#ifdef BARONY_PS3
+		y += settingsAddBooleanOption(*settings_subwindow, y, "map_udp", "Request UPnP",
+			"When hosting, ask the router to open the game UDP port to the internet temporarily. Only play with trusted friends. Resets on quit.",
+			allSettings.request_mapping, [](Button& button){soundToggleSetting(button); allSettings.request_mapping = button.isPressed();});
 #endif
-            
+#endif
+
 #if !defined(NINTENDO)
 #if defined(USE_EOS) && defined(STEAMWORKS)
 		y += settingsAddSubHeader(*settings_subwindow, y, "crossplay", Language::get(5247));
@@ -7660,6 +7690,9 @@ bind_failed:
                 {Setting::Type::Boolean, "holiday_themes"},
                 {Setting::Type::Customize, "holiday_credits"},
                 {Setting::Type::Field, "port_number"},
+#ifdef BARONY_PS3
+                {Setting::Type::Boolean, "map_udp"},
+#endif
             });
 #endif
 #else // defined(NINTENDO)
@@ -12027,6 +12060,10 @@ bind_failed:
 				if (!SDLNet_UDP_Recv(net_sock, net_packet)) {
 					break;
 				}
+#ifdef BARONY_PS3
+				if (!barony::session::fromClient(*net_packet, net_clients, client_disconnected,
+						MAXPLAYERS, true, NUMCLASSES, NUMRACES)) continue;
+#endif
 			} else {
 				if (LobbyHandler.getP2PType() == LobbyHandler_t::LobbyServiceType::LOBBY_STEAM) {
 #ifdef STEAMWORKS
@@ -12477,6 +12514,9 @@ bind_failed:
 			bool gotPacket = false;
 			if (directConnect) {
 			    if (SDLNet_UDP_Recv(net_sock, net_packet)) {
+#ifdef BARONY_PS3
+					if (!barony::session::hello(*net_packet, net_server, MAXPLAYERS, loadingsavegame != 0)) return;
+#endif
 			        if (!handleSafePacket()) {
 			            Uint32 packetId = SDLNet_Read32(&net_packet->data[0]);
 			            if (packetId == 'HELO') {
@@ -12699,6 +12739,9 @@ bind_failed:
 				    if (!SDLNet_UDP_Recv(net_sock, net_packet)) {
 					    break;
 				    }
+#ifdef BARONY_PS3
+					if (!barony::session::fromServer(*net_packet, net_server)) continue;
+#endif
 			    } else {
 				    if (LobbyHandler.getP2PType() == LobbyHandler_t::LobbyServiceType::LOBBY_STEAM) {
 #ifdef STEAMWORKS
@@ -12809,7 +12852,7 @@ bind_failed:
 
 	static void setupNetGameAsServer() {
 	    // allocate data for client connections
-	    net_clients = (IPaddress*) malloc(sizeof(IPaddress) * MAXPLAYERS);
+	    net_clients = (IPaddress*) calloc(MAXPLAYERS, sizeof(IPaddress));
 	    net_tcpclients = (TCPsocket*) malloc(sizeof(TCPsocket) * MAXPLAYERS);
 	    for (int c = 0; c < MAXPLAYERS; c++) {
 		    net_tcpclients[c] = NULL;
@@ -13172,6 +13215,14 @@ bind_failed:
 			}
 #endif
 
+#ifdef BARONY_PS3
+            char address_copy[16]{};
+            Uint16 port = 0;
+            if (!barony::session::split(address, address_copy, port, DEFAULT_PORT)) {
+                systemErrorPrompt("Enter an IPv4 address and a valid UDP port.");
+                goto failed;
+            }
+#else
             // copy address
             char address_copy[128];
             int address_len = (int)strlen(address);
@@ -13198,8 +13249,7 @@ bind_failed:
                 port = DEFAULT_PORT;
 		    }
 
-		    // save address for next time
-		    stringCopyUnsafe(last_address, address, sizeof(last_address));
+#endif
 
 		    // resolve host's address
 		    printlog("resolving host's address at %s...\n", address);
@@ -13207,9 +13257,10 @@ bind_failed:
 			    char buf[1024];
 			    snprintf(buf, sizeof(buf), Language::get(5345), address);
 				systemErrorPrompt(buf);
-				printlog(buf);
+				printlog("%s", buf);
 				goto failed;
 		    }
+		    if (address != last_address) stringCopyUnsafe(last_address, address, sizeof(last_address));
 
 		    // open sockets
 		    printlog("opening UDP socket...\n");
@@ -19960,7 +20011,11 @@ failed:
 	                }
 		            const char privacy_char = 'x';
 	                if (directConnect) {
+#ifdef BARONY_PS3
+                        const Uint16 port = SDLNet_Read16(&net_server.port);
+#else
                         const Uint16 port = ::portnumber;
+#endif
 
                         char hostname[256] = { '\0' };
 						if (currentLobbyType == LobbyType::LobbyJoined) {
@@ -19970,7 +20025,8 @@ failed:
 #ifdef NINTENDO
 							nxGetHostname(hostname, sizeof(hostname));
 #elif defined(BARONY_PS3)
-							stringCopyUnsafe(hostname, "10.1.1.2", sizeof(hostname));
+							if (barony_lan_ipv4(hostname, sizeof(hostname)) != 0)
+								stringCopyUnsafe(hostname, "IP unavailable", sizeof(hostname));
 #elif defined(BARONY_HOST_DIRECT_LAN)
 							stringCopyUnsafe(hostname, "10.1.1.1", sizeof(hostname));
 #else
@@ -20033,6 +20089,16 @@ failed:
 					roomcode_header->setText("");
 #else
 					roomcode_header->setText(Language::get(5464));
+#ifdef BARONY_PS3
+					if (type == LobbyType::LobbyLAN) {
+						roomcode_header->setTickCallback([](Widget& widget){
+							auto& field = static_cast<Field&>(widget);
+							char caption[32];
+							barony::mapping::caption(caption, sizeof(caption), hidden_roomcode, SDLNet_Read16(&net_server.port));
+							if (strcmp(field.getText(), caption)) field.setText(caption);
+						});
+					}
+#endif
 #endif
                 } else {
                     roomcode_header->setText(Language::get(5465));
@@ -20043,6 +20109,9 @@ failed:
 			    roomcode->setVJustify(Field::justify_t::CENTER);
 			    roomcode->setSize(SDL_Rect{Frame::virtualScreenX - 212 - 44 - 292 - 32, 0, 320, 70});
 		        roomcode->setFont(bigfont_outline);
+#ifdef BARONY_PS3
+				if (directConnect) roomcode->setFont(smallfont_outline);
+#endif
 
 				if (roomcodeDisabled) {
 					roomcode->setInvisible(true);
@@ -21975,9 +22044,10 @@ failed:
 		    static const char* tip;
 		    tip = directConnect ? tip_ipaddr : tip_roomcode;
 #ifdef BARONY_PS3
-            // The private LAN transport permits this peer only. Still display
-            // the address and require the user's explicit Connect action.
-            if (directConnect && !last_address[0]) {
+            // A PC on the dedicated Ethernet link can relay to a remote host.
+            char local[16]{};
+            if (directConnect && !last_address[0] && !barony_lan_ipv4(local, sizeof(local))
+                && !strcmp(local, "10.1.1.2")) {
                 snprintf(last_address, sizeof(last_address), "10.1.1.1:%u", (unsigned)DEFAULT_PORT);
             }
 #elif defined(BARONY_HOST_DIRECT_LAN)
@@ -23462,8 +23532,16 @@ failed:
 #else
 		// resolve localhost address
 		Uint16 port = ::portnumber ? ::portnumber : DEFAULT_PORT;
+#ifdef BARONY_PS3
+		if (!barony_lan_port(port)) port = DEFAULT_PORT;
+		if (SDLNet_ResolveHost(&net_server, NULL, port) == -1) {
+			systemErrorPrompt("Unable to open this UDP port.");
+			return;
+		}
+#else
 		int resolve = SDLNet_ResolveHost(&net_server, NULL, port);
 		assert(resolve != -1);
+#endif
 
 		// open socket
 		if (!(net_sock = SDLNet_UDP_Open(port))) {
@@ -23474,6 +23552,9 @@ failed:
 		}
 
 		// create lobby
+#ifdef BARONY_PS3
+		barony::mapping::start(port);
+#endif
 		createLobby(LobbyType::LobbyLAN);
 #endif
 	}

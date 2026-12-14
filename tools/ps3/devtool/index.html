@@ -156,17 +156,26 @@
       <section class="panel">
         <div class="head"><h2>Barony UDP relay</h2><span id="relayState" role="status">Checking…</span></div>
         <form id="relayForm">
-          <label for="relayHost">Friend’s ZeroTier IPv4</label>
           <div class="relayTarget">
-            <input id="relayHost" placeholder="Host address" maxlength="64" autocomplete="off" spellcheck="false" required disabled>
-            <span>:57165</span>
+            <label>Route
+              <select id="relayMode" disabled>
+                <option value="zerotier">ZeroTier</option>
+                <option value="direct">Direct IPv4</option>
+              </select>
+            </label>
+            <label>Host IPv4
+              <input id="relayHost" placeholder="Host address" maxlength="64" autocomplete="off" spellcheck="false" required disabled>
+            </label>
+            <label>UDP port
+              <input id="relayPort" type="number" value="57165" min="1024" max="65535" step="1" inputmode="numeric" required disabled>
+            </label>
             <button id="relayToggle" type="submit" disabled>Start relay</button>
           </div>
           <div id="relayError" class="error" role="alert" hidden></div>
         </form>
         <dl class="endpoints">
           <div><dt>PS3 join address</dt><dd>10.1.1.1:57165</dd></div>
-          <div><dt>This PC · ZeroTier</dt><dd id="relayLocal">—</dd></div>
+          <div><dt>This PC · outgoing IPv4</dt><dd id="relayLocal">—</dd></div>
           <div><dt>PS3 client</dt><dd id="relayClient">—</dd></div>
         </dl>
         <table aria-label="Forwarded game traffic">
@@ -178,12 +187,12 @@
         </table>
       </section>
       <section class="panel">
-        <div class="head"><h2>Join a PC host</h2><span class="eyebrow">Barony v5.0.2</span></div>
+        <div class="head"><h2>Join a host</h2><span class="eyebrow">Barony v5.0.2</span></div>
         <ol>
-          <li>Connect both PCs to the same ZeroTier subnet.</li>
-          <li>Have your friend choose <strong>Host LAN Game</strong> on UDP port <strong>57165</strong> and wait in the lobby.</li>
-          <li>Enter their ZeroTier IPv4 here and select <strong>Start relay</strong>.</li>
-          <li>On PS3, choose <strong>Direct Connect</strong> and join <strong>10.1.1.1:57165</strong>.</li>
+          <li>Have your friend choose <strong>Host LAN Game</strong> and stay in the lobby.</li>
+          <li id="relayViaZeroTier">Connect both PCs to the same ZeroTier subnet. Enter the host PC’s ZeroTier IPv4 and game port.</li>
+          <li id="relayViaDirect" hidden>Enter the host’s public IPv4 and forwarded UDP port. The host router must map that port to the PS3 or PC running Barony. On the same LAN, use its local IPv4 and game port.</li>
+          <li>Select <strong>Start relay</strong>. On your PS3, choose <strong>Direct Connect</strong> and join <strong>10.1.1.1:57165</strong> even if the host uses another port.</li>
         </ol>
         <p>Keep the dev tool running until you leave the game. You can switch back to Console while you play.</p>
       </section>

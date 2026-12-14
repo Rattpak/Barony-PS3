@@ -1,4 +1,4 @@
-"""One PS3 Direct Connect client joining one Barony LAN host over ZeroTier."""
+"""One PS3 Direct Connect client joining one Barony host via IPv4 or ZeroTier."""
 from ipaddress import IPv4Address, IPv4Interface
 import json
 import os
@@ -13,6 +13,7 @@ from bridge import PC, PS3
 GAME_PORT = 57165
 LISTEN = (PC[0], GAME_PORT)
 MAX_PACKET = 512  # src/game.hpp
+TOOL_PORTS = (PS3[1], PC[1], 57170, 57172)
 
 # Find-NetRoute reads Windows' routing decision locally. No peer probes.
 # Pass only a validated numeric address, never user input as PowerShell code.
@@ -26,6 +27,7 @@ $zt = @(Get-NetAdapter -InterfaceDescription 'ZeroTier*' -ErrorAction SilentlyCo
     console = $ps3.IPAddress
     source = $peer.IPAddress
     prefix = $peer.PrefixLength
+    same_link = ($ps3.InterfaceIndex -eq $peer.InterfaceIndex)
     zerotier = ($zt -contains $peer.InterfaceIndex)
     own = $env:BARONY_LAN_HOST -in (Get-NetIPAddress -AddressFamily IPv4).IPAddress
 } | ConvertTo-Json -Compress
@@ -44,10 +46,10 @@ def _routes(host):
             timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise RelayError("Could not check Windows routes. Check the PS3 cable and ZeroTier connection.") from exc
+        raise RelayError("Could not check Windows routes. Check the PS3 cable and host network.") from exc
 
 
-def _source(host):
+def _source(host, mode="zerotier"):
     try:
         if not isinstance(host, str):
             raise ValueError
@@ -56,33 +58,40 @@ def _source(host):
                 or int(peer) < 1 << 24 or host in (PC[0], PS3[0])):
             raise ValueError
     except ValueError:
-        raise RelayError("Enter your friend's ZeroTier IPv4 address without a port.") from None
+        raise RelayError("Enter the host's IPv4 address and UDP port in separate fields.") from None
     route = _routes(str(peer))
-    if route.get("console") != PC[0]:
+    if not isinstance(route, dict) or route.get("console") != PC[0]:
         raise RelayError("The route to 10.1.1.2 must use 10.1.1.1 on the PS3 link.")
-    if route.get("own"):
-        raise RelayError("That address belongs to this PC. Enter your friend's ZeroTier IPv4 address.")
-    if not route.get("zerotier"):
+    if route.get("own") is not False:
+        raise RelayError("Choose a different computer or console as the host.")
+    if route.get("same_link") is not False or route.get("source") == PC[0]:
+        raise RelayError("The host must be reachable on a different adapter from your PS3.")
+    if mode == "zerotier" and route.get("zerotier") is not True:
         raise RelayError("Windows isn't routing this host through ZeroTier. Check the address and network.")
     try:
         local = IPv4Interface((route["source"], route["prefix"]))
+        if (local.ip.is_loopback or local.ip.is_unspecified or local.ip.is_link_local
+                or local.ip.is_multicast or local.ip.is_reserved):
+            raise ValueError
     except (KeyError, TypeError, ValueError):
-        raise RelayError("ZeroTier needs an assigned IPv4 address.") from None
-    if (peer not in local.network or peer in (local.ip, local.network.network_address,
-                                              local.network.broadcast_address)):
+        raise RelayError("The host network needs an assigned IPv4 address.") from None
+    if mode == "zerotier" and peer not in local.network:
         raise RelayError("Choose a different computer on this PC's ZeroTier subnet.")
+    if peer == local.ip or (local.network.prefixlen < 31 and
+                            peer in (local.network.network_address, local.network.broadcast_address)):
+        raise RelayError("Choose the IPv4 address of a single remote host.")
     return str(local.ip)
 
 
-def _socket(address, host=None):
+def _socket(address, remote=None):
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             udp.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         udp.bind(address)
-        if host:
+        if remote:
             # UDP connect selects a single return peer. It sends no datagram.
-            udp.connect((host, GAME_PORT))
+            udp.connect(remote)
         udp.setblocking(False)
         return udp
     except OSError:
@@ -104,6 +113,7 @@ class Relay:
         self._thread = None
         self._running = False
         self._local = self._host = self._error = ""
+        self._mode, self._host_port = "zerotier", GAME_PORT
         self._reset()
 
     def _reset(self):
@@ -130,32 +140,39 @@ class Relay:
             else:
                 state = "Two-way traffic"
             return dict(running=self._running, state=state, local=self._local, host=self._host,
+                        mode=self._mode, host_port=self._host_port,
                         client_port=self._port, error=self._error, last_up=up, last_down=down,
                         up_packets=self._up_packets, down_packets=self._down_packets,
                         up_bytes=self._up_bytes, down_bytes=self._down_bytes)
 
-    def start(self, host):
+    def start(self, host, mode="zerotier", port=GAME_PORT):
         # The routing check runs only on explicit Start, on the HTTP request
         # thread. It never takes a telemetry lock or blocks status reads.
         with self._control:
             if self._running:
                 raise RelayError("Stop the active relay before starting another.")
-            local = _source(host)
+            if mode not in ("zerotier", "direct"):
+                raise RelayError("Choose Direct IPv4 or ZeroTier.")
+            if type(port) is not int or not 1024 <= port <= 65535 or port in TOOL_PORTS:
+                raise RelayError("Use UDP port 1024–65535, excluding 57168, 57169, 57170 and 57172.")
+            local = _source(host, mode)
+            target = (host, port)
             try:
                 lan = _socket(LISTEN)
             except OSError as exc:
                 raise RelayError("Cannot use 10.1.1.1:57165. Check the PS3 link and close any local LAN host.") from exc
             try:
-                remote = _socket((local, 0), host)
+                remote = _socket((local, 0), target)
             except OSError as exc:
                 lan.close()
-                raise RelayError("Cannot open the game connection on ZeroTier.") from exc
+                raise RelayError("Cannot open the game connection. Check the host and network adapter.") from exc
             with self._lock:
                 self._reset()
                 self._local, self._host, self._error = local, host, ""
+                self._mode, self._host_port = mode, port
                 self._running = True
             self._stop.clear()
-            self._thread = threading.Thread(target=self._run, args=(lan, remote), daemon=True)
+            self._thread = threading.Thread(target=self._run, args=(lan, remote, target), daemon=True)
             self._thread.start()
             return self.snapshot()
 
@@ -167,7 +184,7 @@ class Relay:
                 self._thread = None
             return self.snapshot()
 
-    def _run(self, lan, remote):
+    def _run(self, lan, remote, target):
         client = None
         greeted = False
         try:
@@ -195,7 +212,7 @@ class Relay:
                                 if client is not None:
                                     # Even when the PS3 reuses its client port,
                                     # a fresh lobby must not inherit delayed replies.
-                                    replacement = _socket((self._local, 0), self._host)
+                                    replacement = _socket((self._local, 0), target)
                                     remote.close()
                                     remote = replacement
                                 client, greeted = peer, False

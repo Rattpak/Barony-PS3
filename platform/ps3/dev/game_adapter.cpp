@@ -1,5 +1,6 @@
 #include "game_adapter.hpp"
 #include "../gpu/gpu.hpp"
+#include "../spu/dispatch.hpp"
 #include "../ui/cache.hpp"
 #include "../storage/startup.hpp"
 #include "../audio/mixer.hpp"
@@ -185,7 +186,7 @@ void reportPoolTimes() {
 void sample(GameStats& out) {
     out = {};
     out.level = -1;
-    out.spu_jobs = UINT_MAX;
+    out.spu_jobs = spu::jobs();
     out.ticks = ticks;
     const auto gpu = barony::gpu::stats();
     out.draws = gpu.draws;

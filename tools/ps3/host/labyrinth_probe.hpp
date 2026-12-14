@@ -1,7 +1,7 @@
 // Included inside HostScenario only for non-native Debug profile replays.
 // The normal walk replay selects and verifies the copied save first.
 struct LabyrinthProbe {
-    bool enabled = false, fixed = false, route = false, capture = false;
+    bool enabled = false, fixed = false, route = false, capture = false, east = false;
     int initialHP = 0;
     double tileX = -1, tileY = -1, yaw = 0, pitch = 0;
     unsigned index = 0, frame = 0, tick = 0, pair = 0;
@@ -22,12 +22,12 @@ struct LabyrinthProbe {
 
     // sweep|fixed tileX tileY yawDegrees pitchDegrees capture(0|1)
     // Tile centers are n + 0.5. Use -1 -1 to keep the original spawn.
-    // With capture=1, revisit four angles only after collecting all FPS
+    // With capture=1, revisit five angles only after collecting all FPS
     // samples. The first looks up from the saved spawn at the nearby arch.
     struct Check { double x, y, yaw, pitch; };
     static constexpr Check checks[] = {
         {30.5,17.5,57,-15}, {25.15,15.10,188,10.5}, {43.5,13.5,135,10.5},
-        {31.5,39.5,180,10.5}
+        {31.5,39.5,180,10.5}, {43.5,13.5,90,10.5}
     };
     // route -1 -1 0 0 0 uses the fixed positions for this map seed.
     bool configure() {
@@ -41,8 +41,10 @@ struct LabyrinthProbe {
         if (!valid || std::sscanf(line, "%5s %lf %lf %lf %lf %1u %c",
                 mode, &tileX, &tileY, &yaw, &pitch, &readback, &extra) != 6) return false;
         fixed = !std::strcmp(mode, "fixed");
-        route = !std::strcmp(mode, "route");
+        east = !std::strcmp(mode, "east");
+        route = east || !std::strcmp(mode, "route");
         if (route) {
+            if (east && readback) return false;
             capture = readback == 1;
             enabled = tileX == -1 && tileY == -1 && yaw == 0 && pitch == 0 && readback <= 1;
             return enabled;
@@ -73,7 +75,17 @@ struct LabyrinthProbe {
             line[map.width] = '\n';
             std::fwrite(line, 1, map.width + 1, f);
         }
-        std::fprintf(f, "uid sprite tileX tileY z yawDegrees invisible\n");
+        std::fprintf(f, "ceiling #=tile .=opening\n");
+        for (unsigned row = 0; row < map.height; ++row) {
+            char line[257];
+            for (unsigned col = 0; col < map.width; ++col) {
+                const int tile = map.tiles[(col * map.height + row) * MAPLAYERS + OBSTACLELAYER + 1];
+                line[col] = tile && tile != TRANSPARENT_TILE ? '#' : '.';
+            }
+            line[map.width] = '\n';
+            std::fwrite(line, 1, map.width + 1, f);
+        }
+        std::fprintf(f, "uid sprite tileX tileY z yawDegrees invisible pitch roll scaleX scaleY scaleZ focalX focalY focalZ\n");
         unsigned count = 0;
         for (auto* node = map.entities->first; node; node = node->next) {
             if (++count > 4096) {
@@ -81,8 +93,11 @@ struct LabyrinthProbe {
                 break;
             }
             const auto& e = *static_cast<const Entity*>(node->element);
-            std::fprintf(f, "%u %d %.3f %.3f %.2f %.2f %d\n", unsigned(e.getUID()), int(e.sprite),
-                e.x / 16., e.y / 16., double(e.z), e.yaw * 180. / PI, int(e.flags[INVISIBLE]));
+            std::fprintf(f, "%u %d %.3f %.3f %.2f %.2f %d %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n",
+                unsigned(e.getUID()), int(e.sprite), e.x / 16., e.y / 16., double(e.z),
+                e.yaw * 180. / PI, int(e.flags[INVISIBLE]), double(e.pitch), double(e.roll),
+                double(e.scalex), double(e.scaley), double(e.scalez),
+                double(e.focalx), double(e.focaly), double(e.focalz));
         }
         const bool ok = !std::ferror(f);
         return !std::fclose(f) && ok;
@@ -96,7 +111,7 @@ struct LabyrinthProbe {
             yaw = check.yaw;
             pitch = check.pitch;
         } else if (route) {
-            const auto& spot = spots[index / 3];
+            const auto& spot = spots[east ? 3 : index / 3];
             tileX = spot.x;
             tileY = spot.y;
             yaw = spot.angles[index % 3];
@@ -133,6 +148,14 @@ struct LabyrinthProbe {
         // The route runs on a disposable replay. Keep enemies and their AI active.
         if (route) {
             if (stats[0]->HP < initialHP) stats[0]->HP = initialHP;
+            // Repeat the three east sight lines, then move along the open
+            // strip and turn. This fourth window also exercises cold caches.
+            if (east && index == 3 && phase == Measure) {
+                const double angle = (ticks - tick) * 2.0 * PI / 150.;
+                tileX = 43.5 + 1.25 * std::sin(angle);
+                actor.yaw = (112.5 + 22.5 * std::cos(angle)) * PI / 180.;
+                actor.bNeedsRenderPositionInit = true;
+            }
             // Knockback and follower collisions can otherwise move one
             // camera between the three angles at a stop.
             if (actor.x != tileX*16. || actor.y != tileY*16.) {
@@ -167,7 +190,7 @@ struct LabyrinthProbe {
             gpu = barony::gpu::stats();
             return;
         }
-        if (us < (fixed ? 6000000 : route ? 1600000 : 2000000)) return;
+        if (us < (fixed || east ? 6000000 : route ? 1600000 : 2000000)) return;
         const unsigned end = barony::metrics::detail::recorder.frameNumber();
         const auto totals = barony::gpu::stats();
         if (!frame || end <= frame || ticks == tick || totals.failures != gpu.failures)
@@ -184,10 +207,16 @@ struct LabyrinthProbe {
         if (size <= 0 || size >= int(sizeof info)) return fail("probe_overflow");
         barony::platform::milestone("progress", true, info);
         auto& cover=barony::render::cover::world;
+        const auto& roof=barony::render::roof::layer;
+        unsigned cells=0;
+        for(unsigned x=0;x<roof.width;++x) for(unsigned z=0;z<roof.height;++z)
+            cells+=roof.solution.blocked(x,z);
+        std::printf("BNY_ROOF i=%u gen=%u blocks=%u eye=%.2f,%.2f,%.2f vp=%d,%d\n",
+                    index,roof.generation,cells,roof.x,roof.y,roof.z,roof.viewport.w,roof.viewport.h);
         std::printf("BNY_COVER i=%u tests=%u hidden=%u inputs=%u\n",
                     index,cover.tests,cover.hits,cover.inputs);
         cover.tests=cover.hits=cover.inputs=0;
-        if (!fixed && ++index < (route ? 3 * sizeof spots / sizeof spots[0] : 8)) return face(actor);
+        if (!fixed && ++index < (east ? 4 : route ? 3 * sizeof spots / sizeof spots[0] : 8)) return face(actor);
         if (route && capture) { pair = 1; return face(actor); }
         if (capture) barony::platform::captureNext("labyrinth");
         advance(Step::Quit);

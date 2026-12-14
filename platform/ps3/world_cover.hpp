@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/gpu.hpp"
+#include "roof_cover.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -24,6 +25,7 @@ struct Cover {
     unsigned tests=0, hits=0, inputs=0;
 #endif
     void reset(bool enable=false) {
+        roof::layer.reset();
         recording=enable;
         size=smallest=0;
         minArea=.015f;

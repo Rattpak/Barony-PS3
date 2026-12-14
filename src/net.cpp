@@ -17,6 +17,10 @@
 #if defined(BARONY_PS3) || defined(BARONY_HOST_DIRECT_LAN)
 #include "engine/lan_packets.hpp"
 #endif
+#ifdef BARONY_PS3
+#include "platform/ps3/net/session.hpp"
+#include "platform/ps3/net/mapping.hpp"
+#endif
 #include "messages.hpp"
 #include "entity.hpp"
 #include "files.hpp"
@@ -6935,8 +6939,14 @@ void clientHandleMessages(Uint32 framerateBreakInterval)
 		//Direct-connect goes here.
 
 		// receive packets from server
+#ifdef BARONY_PS3
+		for (int i = 0; i < PACKET_LIMIT && SDLNet_UDP_Recv(net_sock, net_packet); ++i)
+		{
+			if (!barony::session::fromServer(*net_packet, net_server)) continue;
+#else
 		while (SDLNet_UDP_Recv(net_sock, net_packet))
 		{
+#endif
 			// filter out broken packets
 			if ( !net_packet->data[0] )
 			{
@@ -9606,8 +9616,15 @@ void serverHandleMessages(Uint32 framerateBreakInterval)
 	{
 		//Direct-connect goes here.
 
+#ifdef BARONY_PS3
+		for (int i = 0; i < PACKET_LIMIT && SDLNet_UDP_Recv(net_sock, net_packet); ++i)
+		{
+			if (!barony::session::fromClient(*net_packet, net_clients, client_disconnected,
+					MAXPLAYERS, false, NUMCLASSES, NUMRACES)) continue;
+#else
 		while (SDLNet_UDP_Recv(net_sock, net_packet))
 		{
+#endif
 			// filter out broken packets
 			if ( !net_packet->data[0] )
 			{
@@ -9769,6 +9786,9 @@ bool handleSafePacket()
 
 void closeNetworkInterfaces()
 {
+#ifdef BARONY_PS3
+	barony::mapping::stop();
+#endif
 	printlog("closing network interfaces...\n");
 
 	receivedclientnum = false;

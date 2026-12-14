@@ -70,6 +70,7 @@ static ConsoleVariable<bool> cvar_sdl_disablejoystickrawinput("/sdl_joystick_raw
 #include "platform/ps3/pad/pad.hpp"
 #include "platform/ps3/game.hpp"
 #include "platform/ps3/font.hpp"
+#include "platform/ps3/net/mapping.hpp"
 #define TTF_OpenFont barony::platform::openFont
 #define TTF_CloseFont barony::platform::closeFont
 #endif
@@ -1551,6 +1552,9 @@ int deinitApp()
     barony::dev::stop();
 #endif
 	closeNetworkInterfaces();
+#ifdef BARONY_PS3
+	barony::mapping::shutdown();
+#endif
 
 	// shutdown SDL subsystems
 	printlog("shutting down SDL and its subsystems...\n");

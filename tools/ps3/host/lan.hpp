@@ -80,7 +80,10 @@ void runLan() {
         // the same debug floor transition as the single-player reference.
         if (!active() || !paired()) break;
         if (host) {
-            if (ticks - startTick < TICKS_PER_SECOND * 3 ||
+            // A Windows host can finish loading several seconds before the
+            // PS3. Leave time for the remote fade and entrance assertion
+            // before triggering the scripted transition.
+            if (ticks - startTick < TICKS_PER_SECOND * 10 ||
                     ticks - client_keepalive[remote] >= ticks - startTick) break;
             loadnextlevel = true;
         }

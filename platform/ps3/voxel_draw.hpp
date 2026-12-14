@@ -2,6 +2,8 @@
 #include "render.hpp"
 #include "gpu/mesh.hpp"
 #include "voxel_faces.hpp"
+#include "roof_models.hpp"
+#include "voxel_cache.hpp"
 #include "metrics/scene_check.hpp"
 #include "src/engine/voxel_mesh.hpp"
 #if defined(__PPU__) && defined(__ALTIVEC__)
@@ -50,18 +52,21 @@ inline Values product(const Values &a,const Values &b) {
         for(int k=0;k<4;++k) c[col*4+row]+=a[k*4+row]*b[col*4+k];
     return c;
 }
-inline gpu::mesh::Transform transform(const Program& program,bool textured,const Values& mvp) {
+inline gpu::mesh::Transform transform(const Program& program,bool textured,const Values& mvp,
+                                      const scenery::Entry* cached=nullptr) {
     const auto *u=program.u;
     gpu::mesh::Transform out;
     auto &c=out.rows;
+    if(textured) {
+        if(cached) std::memcpy(c+7,cached->light,sizeof cached->light);
+        else scenery::lightRows(c+7,u[Model],u[MapDims]);
+    }
     // The register block consists of row vectors. OpenGL uniforms are column-major.
     for(int i=0;i<4;++i) {
         for(int j=0;j<4;++j) c[i][j]=mvp[4*j+i];
         if(i<3) for(int j=0;j<3;++j) c[4+i][j]=u[Remap][4*j+i];
         c[9][i]=u[Factor][i];
         if(textured) {
-            c[7][i]=u[Model][4*i]/(32.f*u[MapDims][0]);
-            c[8][i]=u[Model][4*i+2]/(32.f*u[MapDims][1]);
             c[10][i]=u[Light][i];
             c[11][i]=u[Add][i];
         } else {
@@ -96,10 +101,37 @@ inline gpu::mesh::Result draw(State state,const Program& p,const voxels::View& v
     }
     gpu::mesh::Source source{ctx.array,voxels::store.revision(),view.vertexCount(),&view,pack};
     source.unitAlpha=!scene_check::reference;
-    const auto matrix=transform(p,!p.bright,mvp);
+    auto* cached=scenery::lookup(source,state,!p.bright,u[Model]);
+    const bool repeat=cached && cached->prepare(source,state,u,mvp);
+    if(repeat && cached->hidden) return gpu::mesh::Result::Drawn;
+    const auto matrix=transform(p,!p.bright,mvp,cached);
+    if(repeat) {
+        if(cached->ranges.size) source.visible=&cached->ranges;
+        return gpu::mesh::draw(state,source,matrix,scene);
+    }
     gpu::mesh::Slices slices;
     if(!scene_check::reference && faces::select(slices,state,view,source.slot,source.revision,matrix))
         source.visible=&slices;
+    gpu::mesh::Slices trimmed;
+    if(!scene_check::reference && roof::layer.ready) {
+        if(const auto mask=roof::hiddenBlocks(state,view,source.slot,source.revision,u[Model].v)) {
+            if(!source.visible) {
+                slices.spans[0]={0,source.count};
+                slices.size=1;
+            }
+            roof::trim(trimmed,slices,mask);
+            if(!trimmed.size) {
+                if(cached) cached->hidden=true;
+                return gpu::mesh::Result::Drawn;
+            }
+            source.visible=&trimmed;
+        }
+    }
+    if(cached) {
+        cached->hidden=false;
+        if(source.visible) cached->ranges=*source.visible;
+        else cached->ranges.size=0;
+    }
     return gpu::mesh::draw(state,source,matrix,scene);
 }
 }

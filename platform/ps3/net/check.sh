@@ -17,10 +17,10 @@ grep -q 'PowerPC64' header.txt
 ppu-nm net_probe > symbols.txt
 test -z "$(ppu-nm -u net_probe)"
 ppu-nm -u CMakeFiles/barony_net.dir/sdl2_net/SDLnetUDP.c.obj > udp-imports.txt
-grep -q ' U barony_receive_udp$' udp-imports.txt
-grep -q ' U barony_sendto$' udp-imports.txt
-if grep -Eq ' U (select|recvfrom|sendto)$' udp-imports.txt; then
-    echo "UDP must use the nonblocking peer-checked wrappers"
+grep -q ' U barony_game_receive_udp$' udp-imports.txt
+grep -q ' U barony_game_sendto$' udp-imports.txt
+if grep -Eq ' U (select|recvfrom|sendto|barony_receive_udp|barony_sendto)$' udp-imports.txt; then
+    echo "Game UDP must use the nonblocking game wrappers"
     exit 1
 fi
 if grep -aFq 'BNY_UDP' libbarony_net.a; then
@@ -32,6 +32,7 @@ for name in Init Quit AllocPacket FreePacket AllocSocketSet FreeSocketSet CheckS
     grep -q " T SDLNet_${name}$" symbols.txt || { echo "Missing SDLNet_$name"; exit 1; }
 done
 grep -q 'libnet.a(socket.o)' net_probe.map
+grep -q 'libnetctl.a(' net_probe.map
 grep -q 'libSDL2.a(SDL_error.o)' net_probe.map
 if grep -Eq 'libSDL_net\.a|librt\.a\(socket\.o\)|/usr/lib/x86_64' net_probe.map; then
     echo "Unexpected legacy or host library"

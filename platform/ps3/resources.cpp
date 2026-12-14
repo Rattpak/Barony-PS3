@@ -32,6 +32,8 @@ bool syncTexture(Texture& t) {
 void destroy() {
     for(auto& entry:ctx.textures) if(entry.second.device) release(entry.second.device);
     ctx=Context{};
+    cover::world.reset();
+    for(auto& f:roof::layer.cache) f.version=0;
 }
 static Texture* active() { return findTexture(ctx.units[ctx.unit]); }
 static void toggle(GLenum cap,bool on) {

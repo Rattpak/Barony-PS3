@@ -128,6 +128,12 @@ class Protocol(unittest.TestCase):
 
 
 class LocalDashboard(unittest.TestCase):
+    def test_one_dashboard_per_port(self):
+        with server(Bridge(demo=True), 0) as first:
+            with self.assertRaises(OSError):
+                with server(Bridge(demo=True), first.server_port):
+                    self.fail("second dashboard accepted the same port")
+
     def test_refresh_without_restarting(self):
         bridge = Bridge(demo=True)
         bridge.log("game", "Keep this message")

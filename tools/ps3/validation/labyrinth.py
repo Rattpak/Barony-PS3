@@ -16,7 +16,10 @@ def read(path):
     identity = json.loads((path / "build.json").read_text(encoding="utf-8-sig"))
     lines = (path / "tty.log").read_text(encoding="utf-8-sig", errors="replace").splitlines()
     head, frames, _ = decode(lines, identity)
-    require((path / "labyrinth-probe.txt").read_text().strip() in ("route -1 -1 0 0 0", "route -1 -1 0 0 1"),
+    probe = (path / "labyrinth-probe.txt").read_text().strip()
+    east = probe == "east -1 -1 0 0 0"
+    expected, minimum_us = (4, 6000000) if east else (21, 1600000)
+    require(east or probe in ("route -1 -1 0 0 0", "route -1 -1 0 0 1"),
             "supply a multi-point Labyrinth route")
     groups = []
     previous = 0
@@ -30,7 +33,7 @@ def read(path):
             continue
         v = dict(pair.split("=") for pair in event["detail"].split())
         i, start, n, us = (int(v[k]) for k in ("i", "start", "f", "us"))
-        require(i == len(groups) and i < 21 and start > previous and n > 0 and us >= 1600000,
+        require(i == len(groups) and i < expected and start > previous and n > 0 and us >= minimum_us,
                 "incomplete or reordered sampling window")
         previous = start + n
         section = frames[start:previous]
@@ -40,7 +43,8 @@ def read(path):
             require(sum(getattr(f, field) for f in section) // n == int(v[key]),
                     f"counter mismatch in view {i} ({key})")
         times = sorted(f.dt for f in section)
-        groups.append(dict(room=ROOMS[i//3], x=float(v["x"]), y=float(v["y"]),
+        room = ("East moving" if i == 3 else "East hall") if east else ROOMS[i//3]
+        groups.append(dict(room=room, x=float(v["x"]), y=float(v["y"]),
                            yaw=float(v["yaw"]), pitch=float(v["pitch"]), frames=n, us=us,
                            fps=round(n*1e6/us, 2), tps=round(int(v["ticks"])*1e6/us, 2),
                            p95_ms=round(quantile(times, .95)/1000, 2),
@@ -48,7 +52,7 @@ def read(path):
                            over20ms=sum(t > 20000 for t in times),
                            triangles=int(v["tri"]), draws=int(v["draws"]),
                            wait_ms=int(v["wait_us"])/1000))
-    require(len(groups) == 21, "incomplete route")
+    require(len(groups) == expected, "incomplete route")
     return head, groups
 
 
@@ -60,8 +64,11 @@ def main():
     runs = [read(path) for path in args.paths]
     base, views = runs[0]
     for head, rows in runs:
+        require(len(rows) == len(views), "compare only runs of the same route")
         require(all(head[k] == base[k] for k in ("seed", "width", "height")), "incompatible runs")
         for a, b in zip(views, rows):
+            if a["room"] == "East moving":
+                continue  # Final pose varies with the tick at the end of the sweep.
             if any(abs(a[k]-b[k]) >= .1 for k in ("x", "y", "yaw", "pitch")):
                 print(f"Camera moved in {b['room']} at {b['yaw']} degrees in {head['run']}. "
                       "Exclude this pair from direct comparisons.", file=sys.stderr)

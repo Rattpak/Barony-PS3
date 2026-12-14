@@ -55,11 +55,33 @@ add_custom_command(OUTPUT "${joystick}"
     COMMAND ppu-objcopy --redefine-sym puts=baronyJoystickPuts SDL_sysjoystick.o "${joystick}"
     DEPENDS "${ports}/lib/libSDL2.a" VERBATIM)
 set_source_files_properties("${joystick}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+# sysSpuImageImport needs the ELF bytes themselves. ppu-embedspu exports a
+# Linux SPE program handle instead, so wrap the stripped image as read-only data.
+set(spu_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(spu_object "${spu_dir}/barony_spu.o")
+add_custom_command(OUTPUT "${spu_object}"
+    WORKING_DIRECTORY "${spu_dir}"
+    # Kernels interpret the same aligned DMA byte arrays as typed packets.
+    COMMAND "${sdk}/spu/bin/spu-gcc" -std=gnu11 -O3 -g -Wall -Wno-main -fno-strict-aliasing
+        -ffunction-sections -fdata-sections "-I${sdk}/spu/include" "-I${root}"
+        -MMD -MF barony_spu.d -MT "${spu_object}" "${platform}/spu/worker.c"
+        "-L${sdk}/spu/lib" -lsputhread -Wl,--gc-sections,-Map,barony_spu.map -o barony_spu.elf
+    COMMAND "${sdk}/spu/bin/spu-strip" --strip-all -o barony_spu.bin barony_spu.elf
+    COMMAND "${sdk}/ppu/bin/ppu-objcopy" -I binary -O elf64-powerpc -B powerpc:common64
+        --set-section-alignment .data=128
+        --rename-section .data=.rodata.barony_spu,alloc,load,readonly,data,contents
+        --redefine-sym _binary_barony_spu_bin_start=barony_spu barony_spu.bin barony_spu.o
+    DEPENDS "${platform}/spu/worker.c" "${sdk}/spu/lib/libsputhread.a"
+    DEPFILE "${spu_dir}/barony_spu.d"
+    BYPRODUCTS "${spu_dir}/barony_spu.elf" "${spu_dir}/barony_spu.map" "${spu_dir}/barony_spu.bin"
+    VERBATIM)
+set_source_files_properties("${spu_object}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 add_executable(barony_ppu ${GAME_SOURCES}
     "$<$<CONFIG:Debug>:${root}/tools/ps3/host/scenario.cpp>"
     "$<$<CONFIG:Debug>:${platform}/pad/physical.cpp>"
-    "${streams}" "${joystick}"
+    "${streams}" "${joystick}" "${spu_object}" "${platform}/spu/dispatch.cpp"
     "${platform}/game.cpp" "${platform}/pad/pad.cpp"
+    "${platform}/net/mapping.cpp" "${platform}/net/gateway_io.cpp"
     "${platform}/content/content.cpp" "${platform}/content/index.cpp"
     "${platform}/storage/profile.cpp" "${platform}/storage/savedata.cpp"
     "${platform}/audio/decoder.cpp"

@@ -31,6 +31,7 @@ struct Image {
     uint8_t *at(int x, int y) { return bytes.data() + (y*w+x)*4; }
 };
 inline std::vector<Draw> draws;
+inline unsigned indexedQuads=0;
 struct Mesh {
     bool enabled=false, scene=false;
     unsigned calls=0, revision=0;
@@ -138,12 +139,23 @@ bool draw(const State &state, const Vertex *vertices, size_t count, const Bias *
     if (bias) draws.back().bias.assign(bias,bias+count);
     return true;
 }
-bool primeDepth(const State&,const Vertex*,size_t) { return true; }
+bool primeDepth(const State& state,const Vertex* vertices,size_t count) {
+    return draw(state,vertices,count);
+}
 bool drawScene(const State &state, const Vertex *vertices, size_t count, const Bias *bias)
 {
     if (!draw(state,vertices,count,bias)) return false;
     draws.back().scene=true;
     return true;
+}
+bool drawQuads(const State& state,const Vertex* v,size_t n,bool scene) {
+    CHECK(v && n && n<=256 && !(n%4));
+    Vertex data[384];
+    unsigned count=0;
+    for(unsigned i=0;i<n;i+=4)
+        for(unsigned j:{0u,1u,2u,0u,2u,3u}) data[count++]=v[i+j];
+    indexedQuads+=n/4;
+    return scene ? drawScene(state,data,count,nullptr) : draw(state,data,count);
 }
 } // namespace barony::gpu
 

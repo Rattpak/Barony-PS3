@@ -65,13 +65,13 @@ inline float det(Column a,Column b,Column c) {
 }
 
 struct Planes {
-    float area[3], slope, guard;
+    float area[3], slope, guard[3];
     float clip=0;
     unsigned partial=0;
 
     bool hidden(unsigned side,int coord) const {
         const float base=(side&1) ? -area[side/2] : area[side/2];
-        return base+slope*coord < -guard;
+        return base+slope*coord < -guard[side/2];
     }
 
     // Each sweep is ordered by decreasing distance along its normal.
@@ -168,42 +168,57 @@ inline unsigned backfaces(const Groups& g,const gpu::mesh::Transform& transform,
     const auto& m=transform.rows;
     const auto column=[&](unsigned i){return Column{m[0][i],m[1][i],m[3][i]};};
     const auto x=column(0), y=column(1), z=column(2), t=column(3);
-    float scale=0,clip=0,lateral=0,minW=0;
+    float c[4]{},d[4]{},minW=0;
     for(unsigned i : {0u,1u,3u}) {
         float extent=0;
         for(unsigned j=0;j<3;++j) {
             const float term=std::fabs(m[i][j]);
             extent+=term*g.radius[j];
-            scale=std::max(scale,term);
+            d[i]=std::max(d[i],term);
         }
         if(i==3) {
             if(!(t.w>extent*1.00001f)) return 0;
             minW=t.w-extent;
-            lateral=clip;
         }
-        clip=std::max(clip,extent+std::fabs(m[i][3]));
+        c[i]=extent+std::fabs(m[i][3]);
     }
-    // Allow for RSX DP4 rounding at each vertex. After subtraction the
-    // two independent edges have component errors <= 2*error per unit
-    // length (each voxel edge is at least one unit). Bound all six signed
-    // products, with additional margin for the PPU determinant itself.
-    // Every product uses distinct rows. At most one factor can contain
-    // the W extent, even when a long view distance makes W dominate X/Y.
-    // Thus any two clip extents multiply to at most clip*lateral.
-    const float error=2.e-6f*clip;
-    const float other=BARONY_PS3_VOXEL_PLANES ? lateral : clip;
-    const float edgeError=2.e-6f*other;
-    const float guard=48.f*error*(other+scale+edgeError)*(scale+2*edgeError);
+    const float lateral=std::max(c[0],c[1]),clip=std::max(lateral,c[3]);
+    constexpr float e=2.e-6f;
+#if BARONY_PS3_VOXEL_PLANES
+    // At either triangle's right angle the normalized determinant is
+    // det(A,U,V). A is a clip position and U,V are two different model
+    // axes. In row i a DP4 can perturb A by e*c[i], or an edge by 2*e*c[i]
+    // after subtracting endpoints and dividing by its length (at least 1).
+    // Keep the X,Y,W bounds separate. A distant W cannot occur twice
+    // in the same product, nor can the axis normal to the face be an edge.
+    for(unsigned i : {0u,1u,3u}) d[i]+=2*e*c[i];
+    const float xy=c[0]*c[1],xw=c[0]*c[3],yw=c[1]*c[3];
+    const auto edge=[&](Column a) {
+        return yw*std::fabs(a.x)+xw*std::fabs(a.y)+xy*std::fabs(a.w);
+    };
+    const float ex=edge(x),ey=edge(y),ez=edge(z);
+    // Summing the six products gives at most 2*e*corner from A and
+    // 4*e*(edge(U)+edge(V)+12*e*X*Y*W) from both edges together.
+    // Double the edge allowance and reserve 16*e*corner for the vertex,
+    // PPU determinant, slope times the endpoint and bound arithmetic.
+    const float corner=c[0]*d[1]*d[3]+c[1]*d[0]*d[3]+c[3]*d[0]*d[1];
+    const float padding=2*corner+12*e*xy*c[3];
+    planes.guard[0]=8*e*(padding+ey+ez); // X sweep
+    planes.guard[1]=8*e*(padding+ex+ey); // Z sweep
+    planes.guard[2]=8*e*(padding+ez+ex); // Y sweep
+#else
+    const float scale=std::max({d[0],d[1],d[3]}),error=e*clip;
+    for(auto& guard:planes.guard) guard=48.f*error*(clip+scale+error)*(scale+2*error);
+#endif
     const float signedSlope=det(x,y,z);
     const float slope=std::fabs(signedSlope);
-    if(!std::isfinite(guard+slope+t.x+t.y+t.w)) return 0;
+    if(!std::isfinite(planes.guard[0]+planes.guard[1]+planes.guard[2]+slope+clip)) return 0;
     if(minW<lateral) planes.clip=clip;
     // Plane coordinates are stored in half-voxel units.
     planes.slope=cw ? -.5f*signedSlope : .5f*signedSlope;
-    planes.guard=guard;
     unsigned mask=0;
     auto reject=[&](unsigned side,float area,unsigned axis) {
-        const float bound=guard+g.radius[axis]*slope;
+        const float bound=planes.guard[side/2]+g.radius[axis]*slope;
         if(cw) area=-area;
         planes.area[side/2]=area;
         if(area < -bound) mask|=1u<<side;

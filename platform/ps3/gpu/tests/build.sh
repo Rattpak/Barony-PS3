@@ -3,9 +3,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 out="${1:-out/ps3/runs/gpu}"
 src=platform/ps3/gpu/tests
+export PS3DEV=/opt/ps3dev PSL1GHT=/opt/ps3dev
 export PATH="/opt/ps3dev/ppu/bin:/opt/ps3dev/bin:$PATH"
 mkdir -p "$out/host"
-for test in layout display eye deferred indexed; do
+for test in layout display eye deferred indexed world_quads; do
     g++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
         -fno-sanitize-recover=all "$src/$test.cpp" -o "$out/$test"
     "$out/$test" "$out/$test.ppm" "$out/host/gpu_target.ppm" "$out/host/gpu_display.ppm"

@@ -54,6 +54,7 @@
 #include "ui/Button.hpp"
 #include "platform/ps3/game.hpp"
 #include "platform/ps3/audio/mixer.hpp"
+#include "platform/ps3/spu/visibility.hpp"
 #ifdef BARONY_PS3_DEVTOOL
 #include "platform/ps3/dev/bridge.hpp"
 #endif
@@ -6832,7 +6833,11 @@ void drawAllPlayerCameras() {
 
 			// do occlusion culling from the perspective of this camera
 			DebugStats.drawWorldT2 = std::chrono::high_resolution_clock::now();
+#ifdef BARONY_PS3
+			barony::spu::beginVisibility(map, camera);
+#else
 			occlusionCulling(map, camera);
+#endif
 			glBeginCamera(&camera, true, map);
 #if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
             const bool compareScene = !c && barony::scene_check::request >= 0;
@@ -6957,6 +6962,9 @@ void drawAllPlayerCameras() {
 				{
 				    raycast(camera, minimap, true); // update minimap
 				}
+#ifdef BARONY_PS3
+				barony::spu::finishVisibility(map, camera);
+#endif
 				DebugStats.drawWorldT4 = std::chrono::high_resolution_clock::now();
 				glDrawWorld(&camera, REALCOLORS);
 			}
@@ -6992,6 +7000,9 @@ void drawAllPlayerCameras() {
 				}
 
 			    // player is dead, spectate
+#ifdef BARONY_PS3
+				barony::spu::finishVisibility(map, camera);
+#endif
 				glDrawWorld(&camera, REALCOLORS);
 			}
 
@@ -7832,6 +7843,16 @@ int main(int argc, char** argv)
                         (int)(text->getWidth() * factor),
                         (int)(text->getHeight() * factor)};
                     text->drawColor(SDL_Rect{0,0,0,0}, r, SDL_Rect{0, 0, xres, yres}, makeColor(255, 255, 255, std::min(logoalpha, (Uint16)255)));
+#ifdef BARONY_PS3
+                    auto* credit = Text::get("Ported to PS3 by Rattpak", "fonts/pixel_maz.ttf#32#2",
+                        makeColorRGB(255, 255, 255), makeColorRGB(0, 0, 0));
+                    const float creditScale = factor * (2.f / 3.f);
+                    const int creditWidth = int(credit->getWidth() * creditScale);
+                    const SDL_Rect creditRect{(xres - creditWidth) / 2, r.y + r.h + int(8 * factor),
+                        creditWidth, int(credit->getHeight() * creditScale)};
+                    credit->drawColor(SDL_Rect{0, 0, 0, 0}, creditRect, SDL_Rect{0, 0, xres, yres},
+                        makeColor(208, 208, 208, std::min<Uint16>(logoalpha, 255)));
+#endif
 					if ( logoalpha >= 255 && !fadeout )
 					{
 						fadeout = true;

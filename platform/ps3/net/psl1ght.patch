@@ -37,13 +37,13 @@
      int retval = 0;
  
 +#ifdef BARONY_PS3
-+    if (host == NULL) {
-+        address->host = INADDR_ANY;
-+    } else if (strcmp(host, BARONY_PEER_TEXT) == 0) {
-+        address->host = BARONY_PEER_IP;
-+    } else {
-+        address->host = INADDR_NONE;
-+        SDLNet_SetError("Direct LAN requires " BARONY_PEER_TEXT);
++    /* No name service. A NULL host selects the local UDP listener. */
++    address->host = host ? barony_game_ip(host) : INADDR_ANY;
++    if (address->host == INADDR_NONE) {
++        SDLNet_SetError("Direct Connect requires an IPv4 address");
++        retval = -1;
++    } else if ((host || port) && !barony_lan_port(port)) {
++        SDLNet_SetError("Invalid or reserved game port");
 +        retval = -1;
 +    }
 +#else
@@ -63,7 +63,7 @@
  const char *SDLNet_ResolveIP(const IPaddress *ip)
  {
 +#ifdef BARONY_PS3
-+    return ip->host == BARONY_PEER_IP ? BARONY_PEER_TEXT : NULL;
++    return ip ? barony_game_ip_text(ip->host) : NULL;
 +#else
      struct hostent *hp;
      struct in_addr in;
@@ -191,26 +191,30 @@
  #define srandom srand
  #define random  rand
  #endif
-@@ -152,7 +153,7 @@
+@@ -152,7 +153,12 @@
      SDL_memset(&sock_addr, 0, sizeof(sock_addr));
  
++    if (port && !barony_lan_port(port)) {
++        SDLNet_SetError("Invalid or reserved game port");
++        SDL_free(sock);
++        return NULL;
++    }
      /* Open the socket */
 -    sock->channel = socket(AF_INET, SOCK_DGRAM, 0);
 +    sock->channel = barony_socket(SOCK_DGRAM);
      if ( sock->channel == INVALID_SOCKET )
      {
          SDLNet_SetError("Couldn't create socket");
-@@ -161,7 +162,8 @@
+@@ -161,7 +167,8 @@
  
      /* Bind locally, if appropriate */
      sock_addr.sin_family = AF_INET;
--    sock_addr.sin_addr.s_addr = INADDR_ANY;
 +    sock_addr.sin_len = sizeof(sock_addr);
-+    sock_addr.sin_addr.s_addr = BARONY_LOCAL_IP;
+     sock_addr.sin_addr.s_addr = INADDR_ANY;
      sock_addr.sin_port = SDLNet_Read16(&port);
  
      /* Bind the socket for listening */
-@@ -181,14 +183,17 @@
+@@ -181,14 +188,17 @@
      /* Fill in the channel host address */
      sock->address.host = sock_addr.sin_addr.s_addr;
      sock->address.port = sock_addr.sin_port;
@@ -231,7 +235,7 @@
      /* Receive LAN multicast packets on 224.0.0.1
         This automatically works on Mac OS X, Linux and BSD, but needs
         this code on Windows.
-@@ -334,6 +339,8 @@
+@@ -334,6 +344,8 @@
          return(0);
      }
  
@@ -240,25 +244,25 @@
      /* Set up the variables to send packets */
      sock_len = sizeof(sock_addr);
  
-@@ -356,7 +363,7 @@
+@@ -356,7 +368,7 @@
              sock_addr.sin_addr.s_addr = packets[i]->address.host;
              sock_addr.sin_port = packets[i]->address.port;
              sock_addr.sin_family = AF_INET;
 -            status = sendto(sock->channel,
-+            status = barony_sendto(sock->channel,
++            status = barony_game_sendto(sock->channel,
                      packets[i]->data, packets[i]->len, 0,
                      (struct sockaddr *)&sock_addr,sock_len);
              if ( status >= 0 )
-@@ -379,7 +386,7 @@
+@@ -379,7 +391,7 @@
                  sock_addr.sin_addr.s_addr = binding->address[j].host;
                  sock_addr.sin_port = binding->address[j].port;
                  sock_addr.sin_family = AF_INET;
 -                status = sendto(sock->channel,
-+                status = barony_sendto(sock->channel,
++                status = barony_game_sendto(sock->channel,
                          packets[i]->data, packets[i]->len, 0,
                          (struct sockaddr *)&sock_addr,sock_len);
                  if ( status >= 0 )
-@@ -401,32 +408,6 @@
+@@ -401,32 +413,6 @@
      return(SDLNet_UDP_SendV(sock, &packet, 1));
  }
  
@@ -291,7 +295,7 @@
  /* Receive a vector of pending packets from the UDP socket.
     The returned packets contain the source address and the channel they arrived
     on.  If they did not arrive on a bound channel, the the channel will be set
-@@ -438,7 +419,6 @@
+@@ -438,7 +424,6 @@
  {
      int numrecv, i, j;
      struct UDP_channel *binding;
@@ -299,7 +303,7 @@
      struct sockaddr_in sock_addr;
  
      if ( sock == NULL ) {
-@@ -446,17 +426,15 @@
+@@ -446,17 +431,15 @@
      }
  
      numrecv = 0;
@@ -316,8 +320,8 @@
 -                (struct sockaddr *)&sock_addr,
 -                        &sock_len);
 +        UDPpacket *packet = packets[numrecv];
-+        const ssize_t received = barony_receive_udp(sock->channel, packet->data,
-+                                                    packet->maxlen, &sock_addr);
++        const ssize_t received = barony_game_receive_udp(sock->channel, packet->data,
++                                                         packet->maxlen, &sock_addr);
 +        if (received < 0) {
 +            break;
 +        }

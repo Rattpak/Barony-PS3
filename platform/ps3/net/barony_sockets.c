@@ -1,10 +1,16 @@
 #include "barony_sockets.h"
+#include <net/netctl.h>
+#include <sysmodule/sysmodule.h>
 
 // The optional monitor initializes networking before its worker starts and
 // joins it before SDLNet_Quit. Other builds still initialize on first socket.
 static int initialized;
+static int ctl_ready, ctl_owned, module_owned;
 
 void barony_net_quit(void) {
+    if (ctl_owned) netCtlTerm();
+    if (module_owned) sysModuleUnload(SYSMODULE_NETCTL);
+    ctl_ready = ctl_owned = module_owned = 0;
     if (initialized) {
         netDeinitialize();
         initialized = 0;
@@ -36,6 +42,91 @@ int barony_net_start(void) {
         initialized = 1;
     }
     return 0;
+}
+
+// The PPU and SDL_net both store IPv4 in big-endian order. Accept only
+// dotted decimal so a direct join never starts a blocking DNS lookup.
+static int parse_ipv4(const char* text, in_addr_t* value) {
+    if (!text) return -1;
+    in_addr_t result = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned digits = 0, octet = 0;
+        while (*text >= '0' && *text <= '9') {
+            if (++digits > 3 || (digits > 1 && !octet)) return -1;
+            octet = octet * 10 + (unsigned)(*text++ - '0');
+        }
+        if (!digits || octet > 255 || *text != (i == 3 ? '\0' : '.')) return -1;
+        result = (result << 8) | octet;
+        if (i != 3) ++text;
+    }
+    *value = result;
+    return 0;
+}
+
+static int unicast(in_addr_t address) {
+    const unsigned first = address >> 24;
+    return first != 0 && first != 127 && first < 224;
+}
+
+in_addr_t barony_game_ip(const char* host) {
+    in_addr_t addr;
+    return parse_ipv4(host, &addr) == 0 && unicast(addr) ? addr : INADDR_NONE;
+}
+
+const char* barony_game_ip_text(in_addr_t host) {
+    static char text[16]; // Matches SDLNet_ResolveIP's static result contract.
+    if (!unicast(host)) return NULL;
+    snprintf(text, sizeof(text), "%u.%u.%u.%u", (unsigned)(host >> 24),
+             (unsigned)(host >> 16) & 255, (unsigned)(host >> 8) & 255, (unsigned)host & 255);
+    return text;
+}
+
+// Keep network control optional. The wildcard UDP listener works even if
+// the firmware cannot report an address yet. Do not cache DHCP values.
+static int start_ctl(void) {
+    if (ctl_ready) return 0;
+    if (barony_net_start() < 0) return -1;
+    int rc = sysModuleLoad(SYSMODULE_NETCTL);
+    if (rc != 0 && (unsigned)rc != SYSMODULE_ERR_DUPLICATE) return -1;
+    module_owned = rc == 0;
+    rc = netCtlInit();
+    if (rc != 0 && (unsigned)rc != NET_CTL_ERROR_NOT_TERMINATED) {
+        if (module_owned) sysModuleUnload(SYSMODULE_NETCTL);
+        module_owned = 0;
+        return -1;
+    }
+    ctl_owned = rc == 0;
+    ctl_ready = 1;
+    return 0;
+}
+
+static int interface_info(int field, char* out, size_t capacity) {
+    if (!out || !capacity) return -1;
+    out[0] = '\0';
+    union net_ctl_info info = {0};
+    if (start_ctl() < 0 || netCtlGetInfo(field, &info) != 0) return -1;
+    const char* value = field == NET_CTL_INFO_DEFAULT_ROUTE ? info.default_route :
+                        field == NET_CTL_INFO_NETMASK ? info.netmask : info.ip_address;
+    if (!memchr(value, 0, NET_CTL_IPV4_ADDR_STR_LEN)) return -1;
+    in_addr_t addr;
+    if (parse_ipv4(value, &addr) < 0 || !addr || strlen(value) >= capacity) return -1;
+    if (field == NET_CTL_INFO_NETMASK) {
+        if (~addr & (~addr + 1u)) return -1;
+    } else if (!unicast(addr)) return -1;
+    memcpy(out, value, strlen(value) + 1);
+    return 0;
+}
+
+int barony_lan_ipv4(char* out, size_t capacity) {
+    return interface_info(NET_CTL_INFO_IP_ADDRESS, out, capacity);
+}
+
+int barony_lan_gateway(char* out, size_t capacity) {
+    return interface_info(NET_CTL_INFO_DEFAULT_ROUTE, out, capacity);
+}
+
+int barony_lan_netmask(char* out, size_t capacity) {
+    return interface_info(NET_CTL_INFO_NETMASK, out, capacity);
 }
 
 int barony_socket(int type) {
@@ -93,11 +184,15 @@ void barony_udp_bound(int fd, unsigned port) {
 #define TRACE_UDP(event, limit, fd, status, port) ((void)0)
 #endif
 
-ssize_t barony_sendto(int fd, const void* data, size_t count, int flags,
-                      const struct sockaddr* destination, socklen_t length) {
+static int peer_ok(const struct sockaddr_in* peer, socklen_t length, int game) {
+    if (!peer || length != sizeof(*peer) || peer->sin_family != AF_INET || !peer->sin_port) return 0;
+    return game ? unicast(peer->sin_addr.s_addr) : peer->sin_addr.s_addr == BARONY_PEER_IP;
+}
+
+static ssize_t checked_sendto(int fd, const void* data, size_t count, int flags,
+                              const struct sockaddr* destination, socklen_t length, int game) {
     const struct sockaddr_in* to = (const struct sockaddr_in*)destination;
-    if (!to || length != sizeof(*to) || to->sin_family != AF_INET ||
-        to->sin_addr.s_addr != BARONY_PEER_IP) {
+    if (!peer_ok(to, length, game)) {
         errno = EACCES;
         TRACE_UDP("send_rejected", 4, fd, -1, 0);
         return -1;
@@ -108,7 +203,7 @@ ssize_t barony_sendto(int fd, const void* data, size_t count, int flags,
     return status;
 }
 
-ssize_t barony_receive_udp(int fd, void* data, size_t count, struct sockaddr_in* source) {
+static ssize_t checked_receive(int fd, void* data, size_t count, struct sockaddr_in* source, int game) {
     // The installed PSL1GHT fd_set has 32-bit words. The newlib FD_SET
     // macro indexes and shifts by 64. Poll this single socket directly.
     socklen_t length = sizeof(*source);
@@ -120,12 +215,29 @@ ssize_t barony_receive_udp(int fd, void* data, size_t count, struct sockaddr_in*
         else TRACE_UDP("receive_error", 4, fd, status, 0);
         return -1;
     }
-    if (length != sizeof(*source) || source->sin_family != AF_INET ||
-        source->sin_addr.s_addr != BARONY_PEER_IP) {
+    if (!peer_ok(source, length, game)) {
         errno = EACCES;
         TRACE_UDP("receive_rejected", 4, fd, -1, source->sin_port);
         return -1;
     }
     TRACE_UDP("received", 8, fd, status, source->sin_port);
     return status;
+}
+
+ssize_t barony_game_sendto(int fd, const void* data, size_t count, int flags,
+                           const struct sockaddr* destination, socklen_t length) {
+    return checked_sendto(fd, data, count, flags, destination, length, 1);
+}
+
+ssize_t barony_game_receive_udp(int fd, void* data, size_t count, struct sockaddr_in* source) {
+    return checked_receive(fd, data, count, source, 1);
+}
+
+ssize_t barony_sendto(int fd, const void* data, size_t count, int flags,
+                      const struct sockaddr* destination, socklen_t length) {
+    return checked_sendto(fd, data, count, flags, destination, length, 0);
+}
+
+ssize_t barony_receive_udp(int fd, void* data, size_t count, struct sockaddr_in* source) {
+    return checked_receive(fd, data, count, source, 0);
 }

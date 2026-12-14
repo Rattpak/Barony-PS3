@@ -5,7 +5,14 @@ namespace barony::gpu::detail::arena {
 
 // GCM's IO base stays 1 MiB aligned. The first 256 KiB belongs to the
 // default context, the last 512 KiB to captures. Keep both 64 KiB guards.
-constexpr unsigned alignment = 0x100000, mapping = 2 * alignment;
+constexpr unsigned alignment = 0x100000;
+#if defined(BARONY_SMALL_FIFO) || defined(BARONY_GPU_CHECK)
+constexpr unsigned mapping = 2 * alignment;
+#else
+// A dense Labyrinth frame can exceed 28K words. A larger command buffer
+// amortizes GET waits without changing the render targets or asset pool.
+constexpr unsigned mapping = 4 * alignment;
+#endif
 constexpr unsigned defaults = 0x40000, scratch = mapping - 0x80000;
 constexpr unsigned offset = defaults + 0x10000;
 #if defined(BARONY_SMALL_FIFO) || defined(BARONY_GPU_CHECK)
