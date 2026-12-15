@@ -2,8 +2,18 @@
 #include <stdint.h>
 
 namespace barony::gpu::detail {
-// The command buffer contains one WaitFlip followed by a backend label.
-// Only the CPU wait can move. No second flip may be submitted in the gap.
+// Keep at most one unconfirmed display change. A third scanout surface
+// lets RSX start drawing while the preceding frame waits for vblank.
+// Vertex stream storage has two independent lanes in either mode.
+struct Rotation {
+    unsigned back=1, submitted=0, lane=1;
+    bool triple=false;
+    void advance() {
+        submitted=back;
+        back=triple ? (back==2 ? 0 : back+1) : (back^1);
+        lane^=1;
+    }
+};
 struct FlipState {
     bool pending = false, stream = false;
 #ifndef NDEBUG
@@ -11,6 +21,9 @@ struct FlipState {
     unsigned atPresent = 0, atUpdate = 0, atFence = 0, atAllocation = 0;
     unsigned submitted = 0, completed = 0, single = 0, doubled = 0, longer = 0, invalid = 0;
     uint64_t queuedAt = 0, ageUs = 0, waitUs = 0, blanks = 0;
+    uint64_t backendUs = 0, scanoutUs = 0;
+    uint64_t queuePhaseUs = 0, missedPhaseUs = 0;
+    unsigned behind = 0, unknownPhase = 0;
     int64_t lastUs = 0;
     void submit(uint64_t t) {
         pending = true;
@@ -22,6 +35,18 @@ struct FlipState {
             if (lastUs <= 0 || flipTime <= lastUs) ++invalid;
             else {
                 const int64_t dt = flipTime - lastUs;
+                // Phase at the instant we ask for this flip, relative to
+                // the preceding completed display change. A submission
+                // after the next vblank is already late on the PPU side.
+                const int64_t phase=int64_t(queuedAt)-lastUs;
+                if (phase<0 || phase>1000000) ++unknownPhase;
+                else {
+                    queuePhaseUs+=phase;
+                    if (dt>=25000) {
+                        missedPhaseUs+=phase;
+                        if (phase>=16684) ++behind;
+                    }
+                }
                 // Classify 60 Hz display intervals by the nearest refresh.
                 // The raw flip time and vblank counter are logged too.
                 if (dt < 8333) ++invalid;

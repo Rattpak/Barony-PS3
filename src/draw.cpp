@@ -31,6 +31,7 @@
 #include "platform/ps3/spu/dispatch.hpp"
 #include "platform/ps3/spu/view.h"
 #include "platform/ps3/spu/visibility.hpp"
+#include "platform/ps3/voxel_batch.hpp"
 #include "platform/ps3/metrics/scene_check.hpp"
 #include "platform/ps3/metrics/render_cost.hpp"
 #ifdef BARONY_PS3_DEBUG_PROFILE
@@ -4029,6 +4030,8 @@ bool dispatchView(map_t& level, view_t& camera, int cx, int cy, const ViewCone& 
     static_assert(sizeof(bool) == 1 && MAPLAYERS == 3);
     static_assert(sizeof(ViewInput) <= 16384 && sizeof(ViewOutput) <= 16384);
     const int w = level.width, h = level.height;
+    // A camera can end before it draws its final predicted ceiling model.
+    barony::render::roof::voxelBatch.finish(true);
     if (!ready() || w <= 0 || h <= 0 || w > VIEW_AXIS || h > VIEW_AXIS || w*h > VIEW_CELLS ||
         !(std::fabs(camera.x) <= 512 && std::fabs(camera.y) <= 512 &&
           std::fabs(cone.forwardX) <= 1 && std::fabs(cone.forwardY) <= 1 && std::fabs(cone.cutoff) <= 1))

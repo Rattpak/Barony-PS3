@@ -8,6 +8,9 @@
 #include "../tiles/atlas.hpp"
 #include "src/engine/voxel_mesh.hpp"
 #include <limits>
+#ifdef BARONY_TEST_WORLD_MASK
+#include "world_mock.hpp"
+#endif
 #ifdef BARONY_TEST_WORLD_CHUNKS
 #include "../world_corners.hpp"
 #include "../world_cover.hpp"

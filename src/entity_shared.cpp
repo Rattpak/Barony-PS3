@@ -11,6 +11,9 @@ See LICENSE for details.
 
 
 #include "entity.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/simulation/flame.hpp"
+#endif
 Entity::Entity(Sint32 in_sprite, Uint32 pos, list_t* entlist, list_t* creaturelist) :
 	lightBonus(0.f),
 	chanceToPutOutFire(skill[37]),
@@ -452,10 +455,12 @@ Entity::Entity(Sint32 in_sprite, Uint32 pos, list_t* entlist, list_t* creatureli
 #ifndef EDITOR
 	lerpCurrentState.resetMovement();
 	lerpCurrentState.resetPosition();
+#ifndef BARONY_PS3
 	lerpPreviousState.resetMovement();
 	lerpPreviousState.resetPosition();
 	lerpRenderState.resetMovement();
 	lerpRenderState.resetPosition();
+#endif
 #endif
 	bNeedsRenderPositionInit = true;
 	bUseRenderInterpolation = false;
@@ -489,6 +494,11 @@ Entity::Entity(Sint32 in_sprite, Uint32 pos, list_t* entlist, list_t* creatureli
 		{
 			uid = entity_uids;
 			entity_uids++;
+#ifdef BARONY_PS3
+			// Keep the UID and increment even for a flame. Its setUID call
+			// still erases any duplicate old key and registers -3 normally.
+			if ( pos != barony::simulation::appendFlame )
+#endif
 			map.entities_map.insert({ uid, mynode });
 		}
 		else

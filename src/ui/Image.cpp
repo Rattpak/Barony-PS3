@@ -5,6 +5,8 @@
 #include "Image.hpp"
 #include "Frame.hpp"
 #ifdef BARONY_PS3
+#include <array>
+#include <cstdint>
 #include "platform/ps3/ui/lookup.hpp"
 #ifndef BARONY_TEST_IMAGE_IO
 #include "platform/ps3/draw_backend.hpp"
@@ -618,6 +620,10 @@ void Image::drawClockwise(
 
 #ifdef BARONY_PS3
 static barony::ui::Lookup<Image> hashed_images;
+// Persistent HUD paths recur every frame. Use the caller's address only
+// to choose a slot. Never keep the caller's pointer or trust its contents
+// to stay the same. The pool can evict pixels without moving the wrapper.
+static std::array<Image*, 512> imageHints{};
 #else
 static std::unordered_map<std::string, Image*> hashed_images;
 static const size_t IMAGE_BUDGET = 1 * 1024 * 1024 * 512; // in bytes
@@ -683,7 +689,22 @@ Image* Image::get(size_t hash, const char* name) {
 }
 
 Image* Image::get(const char* name) {
+#ifdef BARONY_PS3
+	if (!name || !*name) return nullptr;
+	const auto address = reinterpret_cast<std::uintptr_t>(name);
+	auto& hint = imageHints[((address >> 4) ^ (address >> 13)) & (imageHints.size() - 1)];
+	if (hint && std::strcmp(hint->getName(), name) == 0) {
+#ifdef BARONY_PS3_DEBUG_PROFILE
+		++barony::metrics::engine::loop.work.images.hits;
+#endif
+		barony::ui::images.touch(hint->residency);
+		return hint;
+	}
+	hint = get(hash(name), name);
+	return hint;
+#else
 	return get(hash(name), name);
+#endif
 }
 
 void Image::dumpCache() {
@@ -693,6 +714,9 @@ void Image::dumpCache() {
 #endif
 #ifdef BARONY_SPINNER_TRIAL
 	if (spinners.live) spinnerReport();
+#endif
+#ifdef BARONY_PS3
+	imageHints.fill(nullptr);
 #endif
 	for (auto image : hashed_images) {
 		delete image.second;

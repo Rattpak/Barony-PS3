@@ -364,8 +364,13 @@ void TimerExperiments::updateEntityInterpolationPosition(Entity* entity)
 			entity->lerpCurrentState.yaw.position = entity->yaw;
 			entity->lerpCurrentState.roll.position = entity->roll;
 			entity->lerpCurrentState.resetMovement();
+#ifdef BARONY_PS3
+			entity->lerpPreviousState.capture(entity->lerpCurrentState);
+			entity->lerpRenderState = entity->lerpPreviousState;
+#else
 			entity->lerpPreviousState = entity->lerpCurrentState;
 			entity->lerpRenderState = entity->lerpCurrentState;
+#endif
 		}
 		return;
 	}
@@ -747,8 +752,34 @@ void TimerExperiments::updateClocks()
 		//cameraRenderState[i].yaw.position = a1 + alpha * (fmod(3 * PI + fmod(adiff, 2 * PI), 2 * PI) - PI);
 	}
 #ifdef BARONY_PS3
+	// Nearly all angles stay in range. Keep the old normalization path for
+	// wraparound, negative values and non-finite inputs.
+	const auto normalize = [](double& value) {
+		if ( value >= 0.0 && value < 2 * PI ) { return; }
+		State axis{0.0, 0.0, value};
+		axis.normalize(0, 2 * PI);
+		value = axis.position;
+	};
+	const auto blendAngle = [](double previous, double current, double blend) {
+		// current is already normalized. Equal endpoints give a zero delta
+		// in lerpAngle. Keep the final multiply and add for signed zeros.
+		static_assert(3 * PI - 2 * PI == PI);
+		if ( previous == current ) { return previous + blend * 0.0; }
+		return lerpAngle(previous, current, blend);
+	};
+	const std::chrono::duration<double> stepDuration = dt;
 	for ( auto* node = map.entities->first; node; node = node->next )
 	{
+#ifdef __PPU__
+		if ( node->next && node->next->element )
+		{
+			const auto* next = static_cast<const Entity*>(node->next->element);
+			__builtin_prefetch(&next->lerpPreviousState);
+			__builtin_prefetch(&next->lerpCurrentState.yaw);
+			__builtin_prefetch(&next->bUseRenderInterpolation);
+			__builtin_prefetch(&next->x);
+		}
+#endif
 		auto* entity = static_cast<Entity*>(node->element);
 		if ( !entity->bUseRenderInterpolation ) { continue; }
 		auto& current = entity->lerpCurrentState;
@@ -756,40 +787,49 @@ void TimerExperiments::updateClocks()
 		{
 			// Only the last snapshot is consumed. Do not collapse multiple
 			// integration steps into one multiply, which changes rounding.
-			if ( step + dt == timepoint ) { entity->lerpPreviousState = current; }
-			integrate(current.x, step, dt);
-			integrate(current.y, step, dt);
-			integrate(current.z, step, dt);
-			integrate(current.yaw, step, dt);
-			integrate(current.pitch, step, dt);
-			integrate(current.roll, step, dt);
+			if ( step + dt == timepoint ) { entity->lerpPreviousState.capture(current); }
+			integrate(current.x, step, stepDuration);
+			integrate(current.y, step, stepDuration);
+			integrate(current.z, step, stepDuration);
+			integrate(current.yaw, step, stepDuration);
+			integrate(current.pitch, step, stepDuration);
+			integrate(current.roll, step, stepDuration);
 		}
+		entity->lerpRenderState.blendTranslation(current, entity->lerpPreviousState, alpha);
+		normalize(current.yaw.position);
+		normalize(current.roll.position);
+		normalize(current.pitch.position);
 #else
+	constexpr auto blendAngle = &TimerExperiments::lerpAngle;
 	for ( auto& entity : entitiesToInterpolate )
 	{
-#endif
 		entity->lerpRenderState = entity->lerpCurrentState * alpha + entity->lerpPreviousState * (1.0 - alpha);
 		// make sure these are limited to prevent large jumps
 		entity->lerpCurrentState.yaw.normalize(0, 2 * PI);
 		entity->lerpCurrentState.roll.normalize(0, 2 * PI);
 		entity->lerpCurrentState.pitch.normalize(0, 2 * PI);
+#endif
 
 		entity->lerpRenderState.yaw.position = 
-			lerpAngle(entity->lerpPreviousState.yaw.position, entity->lerpCurrentState.yaw.position, alpha);
+			blendAngle(entity->lerpPreviousState.yaw.position, entity->lerpCurrentState.yaw.position, alpha);
 		entity->lerpRenderState.roll.position = 
-			lerpAngle(entity->lerpPreviousState.roll.position, entity->lerpCurrentState.roll.position, alpha);
+			blendAngle(entity->lerpPreviousState.roll.position, entity->lerpCurrentState.roll.position, alpha);
 		entity->lerpRenderState.pitch.position = 
-			lerpAngle(entity->lerpPreviousState.pitch.position, entity->lerpCurrentState.pitch.position, alpha);
+			blendAngle(entity->lerpPreviousState.pitch.position, entity->lerpCurrentState.pitch.position, alpha);
 
-		entity->lerpRenderState.yaw.normalize(0, 2 * PI);
-		entity->lerpRenderState.roll.normalize(0, 2 * PI);
-		entity->lerpRenderState.pitch.normalize(0, 2 * PI);
 #ifdef BARONY_PS3
+		normalize(entity->lerpRenderState.yaw.position);
+		normalize(entity->lerpRenderState.roll.position);
+		normalize(entity->lerpRenderState.pitch.position);
 		// The draw loop restores the simulation positions after all cameras.
 		entity->lerp_ox = entity->x;
 		entity->lerp_oy = entity->y;
 		entity->x = entity->lerpRenderState.x.position * 16.0;
 		entity->y = entity->lerpRenderState.y.position * 16.0;
+#else
+		entity->lerpRenderState.yaw.normalize(0, 2 * PI);
+		entity->lerpRenderState.roll.normalize(0, 2 * PI);
+		entity->lerpRenderState.pitch.normalize(0, 2 * PI);
 #endif
 	}
 }
@@ -1426,12 +1466,26 @@ void gameLogic(void)
 			// animate tiles
 			if ( !gamePaused )
 			{
+#ifdef BARONY_PS3
+				// Only floor tiles can emit sounds or bubbles. The 200-tick
+				// sound schedule is a subset of the 40-tick bubble schedule.
+				// Carry the next eligible y across columns in the original RNG order.
+				constexpr int period = 40;
+				static_assert((TICKS_PER_SECOND * 4) % period == 0);
+				int y = ticks % period;
+				for ( int x = 0; x < map.width; ++x, y -= map.height )
+				{
+					for ( ; y < map.height; y += period )
+					{
+						constexpr int z = 0;
+#else
 				int x, y, z;
 				for ( x = 0; x < map.width; x++ )
 				{
 					for ( y = 0; y < map.height; y++ )
 					{
 						for ( z = 0; z < MAPLAYERS; z++ )
+#endif
 						{
 							int index = z + y * MAPLAYERS + x * MAPLAYERS * map.height;
 							if ( animatedtiles[map.tiles[index]] )
@@ -2848,15 +2902,20 @@ void gameLogic(void)
 					}
 				}
 				}
-			for ( node = map.entities->first; node != nullptr; node = node->next )
+#ifdef BARONY_PS3
+			if ( barony::simulation::BehaviorMark<>::finishPassNeedsClear() )
+#endif
 			{
-				entity = (Entity*)node->element;
-				entity->ranbehavior = false;
-			}
-			for ( node = map.worldUI->first; node != nullptr; node = node->next )
-			{
-				entity = (Entity*)node->element;
-				entity->ranbehavior = false;
+				for ( node = map.entities->first; node != nullptr; node = node->next )
+				{
+					entity = (Entity*)node->element;
+					entity->ranbehavior = false;
+				}
+				for ( node = map.worldUI->first; node != nullptr; node = node->next )
+				{
+					entity = (Entity*)node->element;
+					entity->ranbehavior = false;
+				}
 			}
 			DebugStats.eventsT4 = std::chrono::high_resolution_clock::now();
 			if ( multiplayer == SERVER )
@@ -3347,12 +3406,26 @@ void gameLogic(void)
 			// animate tiles
 			if ( !gamePaused )
 			{
+#ifdef BARONY_PS3
+				// Only floor tiles can emit sounds or bubbles. The 200-tick
+				// sound schedule is a subset of the 40-tick bubble schedule.
+				// Carry the next eligible y across columns in the original RNG order.
+				constexpr int period = 40;
+				static_assert((TICKS_PER_SECOND * 4) % period == 0);
+				int y = ticks % period;
+				for ( int x = 0; x < map.width; ++x, y -= map.height )
+				{
+					for ( ; y < map.height; y += period )
+					{
+						constexpr int z = 0;
+#else
 				int x, y, z;
 				for ( x = 0; x < map.width; x++ )
 				{
 					for ( y = 0; y < map.height; y++ )
 					{
 						for ( z = 0; z < MAPLAYERS; z++ )
+#endif
 						{
 							int index = z + y * MAPLAYERS + x * MAPLAYERS * map.height;
 							if ( animatedtiles[map.tiles[index]] )

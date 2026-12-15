@@ -25,8 +25,7 @@ struct Cover {
     unsigned size=0, smallest=0;
     bool recording=false;
     bool scan=true, rejected=false;
-    unsigned retry=0;
-    float projection[16]{};
+    unsigned retry=0, backoff=0;
     float minArea=.015f;
 #if defined(BARONY_PS3_DEBUG_PROFILE)
     unsigned tests=0, hits=0, inputs=0;
@@ -39,16 +38,19 @@ struct Cover {
         minArea=.015f;
         if(!enable) return;
         // Keep submitting the depth prepass. If no mesh was hidden by a
-        // single face, temporarily skip only that CPU test for a fixed
-        // camera. Never carry a positive occlusion result between frames.
-        scan=!viewProjection || rejected || !retry ||
-             std::memcmp(projection,viewProjection,sizeof projection);
-        rejected=false;
-        if(!viewProjection) retry=0;
+        // single face, briefly skip only that optional CPU test. This can
+        // draw more geometry after a turn, never suppress a visible model.
+        scan=!viewProjection || rejected || !retry;
+        // Open rooms can miss for thousands of frames. After two failed
+        // probes, check at most every 32 frames. The first confirmed
+        // rejection restores every-frame checks immediately.
+        if(!viewProjection) retry=backoff=0;
         else if(scan) {
-            std::memcpy(projection,viewProjection,sizeof projection);
-            retry=7;
-        } else --retry;
+            backoff=rejected || !backoff ? 8u : std::min(32u,backoff*2);
+            retry=backoff-1;
+        }
+        else --retry;
+        rejected=false;
     }
     bool eligible(const gpu::State& s) const {
         const auto& v=s.viewport;

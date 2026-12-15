@@ -73,8 +73,21 @@ inline Entry* lookup(const gpu::mesh::Source& source,const State& state,
     if(!BARONY_PS3_SCENERY_CACHE || type>=6 || source.count<1024*6 || !source.unitAlpha ||
        !textured || !state.cullBack || !state.depthTest || state.nearDepth!=0 || state.farDepth!=1)
         return nullptr;
-    static Entry entries[128]{};
-    const unsigned index=cell(model.v[12])*11+cell(model.v[14])+(type<2 ? 64 : 0);
-    return &entries[index&127];
+    // One byte per 32-unit cell directs repeated draws to a dense working
+    // set. Keep pillars and roofs separate even when they share an X/Z.
+    // Recycling an entry only invalidates its old hint. Entry::prepare
+    // still compares the mesh, pose and projection before reusing ranges.
+    static Entry entries[256]{};
+    static uint8_t slots[8192]{};
+    static uint16_t owner[256]{};
+    static unsigned next=0;
+    const unsigned key=((cell(model.v[12])&63u)<<6) | (cell(model.v[14])&63u) |
+                       (type<2 ? 4096u : 0u);
+    auto& slot=slots[key];
+    if(owner[slot]!=key+1) {
+        slot=uint8_t(next++);
+        owner[slot]=uint16_t(key+1);
+    }
+    return &entries[slot];
 }
 } // namespace barony::render::models::scenery

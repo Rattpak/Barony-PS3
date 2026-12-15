@@ -2,6 +2,7 @@
 #include "platform/ps3/ui/menu_warmup.hpp"
 #include "platform/ps3/ui/prompt.hpp"
 #include <rapidjson/document.h>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <unordered_map>
@@ -244,6 +245,49 @@ int main(int, char** argv) {
         Image::dumpCache();
         CHECK(!stats.residents && !stats.cpu && !stats.rsx && !stats.names);
     }
+    // Reuse the same caller address for different assets and sampler flags.
+    // Compare against the explicit hash path, which bypasses the shortcut.
+    CHECK(!Image::get(nullptr) && !Image::get(""));
+    char key[96];
+    for (const char* prefix : {"", "*", "#", "*#", "#*", ""}) {
+        for (const char* path : {pressed, released}) {
+            snprintf(key, sizeof key, "%s%s", prefix, path);
+            auto* expected = Image::get(Image::hash(key), key);
+            CHECK(expected && Image::get(key) == expected && Image::get(key) == expected);
+            CHECK(std::strcmp(expected->getName(), key) == 0 && glIsTexture(expected->getTexID()));
+        }
+    }
+    CHECK(stats.residents == 10);
+    Image::dumpCache();
+    CHECK(!stats.names && !stats.residents);
+    CHECK(Image::get(key) && stats.residents == 1);
+    Image::dumpCache();
+
+    // Touch a hot wrapper by name only. The untouched one should lose
+    // its pixels under pressure but remain usable through the same hint.
+    char names[2][96];
+    snprintf(names[0], sizeof names[0], "*%s", pressed);
+    snprintf(names[1], sizeof names[1], "#%s", released);
+    auto* hotIcon = Image::get(names[0]);
+    auto* coldIcon = Image::get(names[1]);
+    CHECK(hotIcon && coldIcon && hotIcon != coldIcon);
+    const auto hotTexture = hotIcon->getTexID();
+    barony::ui::endFrame();
+    CHECK(Image::get(names[0]) == hotIcon);
+    const auto prePressure = stats;
+    for (int i = 1; i <= 5; ++i) {
+        const auto path = std::string(i, '*') + "images/ui/LoadingScreen/backdrop2.png";
+        auto* image = Image::get(Image::hash(path.c_str()), path.c_str());
+        CHECK(image && image->getSurf());
+    }
+    barony::ui::endFrame();
+    CHECK(stats.evictions == prePressure.evictions + 1);
+    CHECK(hotIcon->getTexID() == hotTexture && stats.reloads == prePressure.reloads);
+    CHECK(Image::get(names[1]) == coldIcon && coldIcon->getSurf());
+    CHECK(stats.reloads == prePressure.reloads + 1 && !stats.denied);
+    Image::dumpCache();
+    CHECK(!stats.names && !stats.residents && !stats.cpu && !stats.rsx);
+    std::puts("PASS image hints, mutable paths, sampler flags, pinning, eviction and cache clear");
     SDL_GL_DeleteContext(context);
     SDL_DestroyWindow(window);
     SDL_Quit();

@@ -49,6 +49,7 @@ inline unsigned direct = 0;
 inline unsigned clipHits = 0;
 inline unsigned lightMisses = 0;
 inline unsigned reusedChunks = 0;
+inline unsigned filteredRelights = 0;
 inline unsigned depthVertices = 0;
 #else
 inline constexpr bool indexed = true;

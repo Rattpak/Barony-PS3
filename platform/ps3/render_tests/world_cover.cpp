@@ -115,6 +115,19 @@ void edges() {
     draw(true);
     draw(false);
     vp[15]=1;
+    for(unsigned i=0;i<6;++i) {
+        ++vp[12];
+        draw(false);
+        CHECK(!hidden(-2));
+    }
+    draw(true);
+    for (unsigned delay : {16u,32u,32u}) {
+        for(unsigned i=1;i<delay;++i) draw(false);
+        draw(true);
+    }
+    CHECK(hidden(-2));
+    draw(true);
+    for(unsigned i=1;i<8;++i) draw(false);
     draw(true);
     cover.reset(true);
     record(s,q);

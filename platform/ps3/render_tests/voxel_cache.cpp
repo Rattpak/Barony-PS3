@@ -69,6 +69,29 @@ int main() {
     s.depthTest=true; s.farDepth=.99f; CHECK(!scenery::lookup(key,s,true,model));
     s.farDepth=1;
 
+    // A 12 by 12 room with a pillar every fourth cell fits in the cache,
+    // including cells that used to collide in the direct-mapped table.
+    const auto room=[&](unsigned first) {
+        auto source=key;
+        auto pose=model;
+        const auto visit=[&](unsigned i) {
+            source.slot=i<144 ? 1218 : 1215;
+            const unsigned j=i<144 ? i : (i-144)*4;
+            pose[12]=16+32*(first+j/12);
+            pose[14]=16+32*(first+j%12);
+            return scenery::lookup(source,s,true,pose);
+        };
+        scenery::Entry* saved[180];
+        for(unsigned i=0;i<180;++i) {
+            saved[i]=visit(i);
+            CHECK(saved[i]);
+            for(unsigned j=0;j<i;++j) CHECK(saved[i]!=saved[j]);
+        }
+        for(unsigned i=0;i<180;++i) CHECK(visit(i)==saved[i]);
+    };
+    for(unsigned i=0;i<4;++i) room(1+i*13);
+    room(1);
+
     struct Model {
         int sizex=10,sizey=10,sizez=10;
         unsigned char* data;

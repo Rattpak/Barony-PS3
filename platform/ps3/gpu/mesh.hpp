@@ -55,7 +55,7 @@ inline bool identityColor(const Source& source,const Transform& transform) {
     return source.unitAlpha && !std::memcmp(transform.rows+4,rgb,sizeof(rgb));
 }
 
-enum class Path : uint8_t { Standard, Identity, Direct };
+enum class Path : uint8_t { Standard, Identity, Direct, Modulate };
 inline Path selectPath(bool fast, bool textured, const Source& source, const Transform& transform) {
     if (!fast || !identityColor(source,transform)) return Path::Standard;
     // Textured models without ambient or solid addends can pass c[11]
@@ -63,7 +63,11 @@ inline Path selectPath(bool fast, bool textured, const Source& source, const Tra
     // and any nonzero channel (including alpha) on the full lighting path.
     static constexpr float zero[4]{};
     if (textured && !std::memcmp(transform.rows[10],zero,sizeof zero) &&
-        !std::memcmp(transform.rows[12],zero,sizeof zero)) return Path::Direct;
+        !std::memcmp(transform.rows[12],zero,sizeof zero)) {
+        // Only a literal all-positive-zero additive color can omit the
+        // second varying. Preserve fractional opacity in the first color.
+        return std::memcmp(transform.rows[11],zero,sizeof zero) ? Path::Direct : Path::Modulate;
+    }
     return Path::Identity;
 }
 

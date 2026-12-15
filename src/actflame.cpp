@@ -15,6 +15,9 @@
 #include "entity.hpp"
 #include "prng.hpp"
 #include "player.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/simulation/flame.hpp"
+#endif
 
 /*-------------------------------------------------------------------------------
 
@@ -180,7 +183,13 @@ Entity* spawnFlame(Entity* parentent, Sint32 sprite )
 	}
 
 	double vel;
+#ifdef BARONY_PS3
+	// Keep the intro's intermediate UID 0 and the client's -2 path.
+	const auto pos = !intro && multiplayer != CLIENT ? barony::simulation::appendFlame : 1u;
+	Entity* entity = newEntity(sprite, pos, map.entities, nullptr);
+#else
 	Entity* entity = newEntity(sprite, 1, map.entities, nullptr); // flame particle
+#endif
 	if ( intro )
 	{
 		entity->setUID(0);

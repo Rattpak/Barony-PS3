@@ -81,6 +81,22 @@ def uint(value, maximum=MAX_UINT):
     return type(value) is int and 0 <= value <= maximum
 
 
+def worker_sample(raw):
+    """Each console interval is self-contained, even after a lost datagram."""
+    fields = ("us", "frames", "view", "roof", "wait", "peak", "jobs", "missed")
+    if not isinstance(raw, dict) or not all(uint(raw.get(k)) for k in fields):
+        return
+    us, frames, view, roof, wait, peak, jobs, missed = (raw[k] for k in fields)
+    voxel = raw.get("voxel", 0)  # Earlier workers only handle visibility and roofs.
+    if not uint(voxel) or not us or not frames or wait > us:
+        return
+    total = view + roof + voxel
+    if total > us or peak > max(view, roof, voxel) or (not jobs and total):
+        return
+    return dict(busy=100*total/us, visibility=100*view/us, roof=100*roof/us, voxel=100*voxel/us,
+                wait_us=wait/frames, peak_us=peak, jobs=jobs, missed=missed)
+
+
 def parse(data):
     """Only admit bounded, typed fields from a single protocol-v1 datagram."""
     if not 0 < len(data) < 1300:
@@ -128,6 +144,9 @@ def parse(data):
         result["region"] = obj["region"]
     if obj.get("build") in ("development", "standalone"):
         result["build"] = obj["build"]
+    worker = worker_sample(obj.get("spu"))
+    if worker is not None:
+        result["spu"] = worker
     raw = obj.get("pools")
     if isinstance(raw, dict):
         pools = {k: raw[k] for k in POOLS if k not in ("other", "rother") and uint(raw.get(k), 256 * MIB)}

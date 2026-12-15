@@ -19,7 +19,7 @@ struct Display {
     uint32_t *queueStart = nullptr;
     uint32_t queueOffset = 0, wraps = 0;
     volatile uint32_t *fence = nullptr;
-    uint32_t color[2]{}, used = 0, pitch = 0;
+    uint32_t color[3]{}, used = 0, pitch = 0;
     uint16_t w = 0, h = 0;
     const char *error = nullptr;
     static constexpr unsigned kMiB = 1u << 20;
@@ -148,10 +148,10 @@ struct Display {
         return true;
     }
 
-    // Budget whole command groups, leaving a word for the jump. Avoid the
-    // default FIFO rollover callback. Drain the current group before wrapping
-    // so an old GET at the start can never look like a completed jump.
-    bool reserveCommands(unsigned words)
+    // A guarded rollover publishes the jump and lets the CPU fill only
+    // the retired prefix until RSX has followed it. A small or unverified
+    // FIFO still waits for both GET positions as before.
+    bool reserveCommands(unsigned words, bool* guarded=nullptr)
     {
         if (context->current < queueStart || context->current >= context->end) return false;
         if (unsigned(context->end - context->current) > words) return true;
@@ -173,11 +173,18 @@ struct Display {
             printf("rsx fifo wrap=%u tail=%08x jump=%08x put=%08x get=%08x\n",
                    wraps, tail, queueOffset, control->put, control->get);
 #endif
-        rsxFlushBuffer(context);
-        if (!waitGet(tail)) return false;
+        const bool overlap=guarded && arena::active && arena::canWrap(control->get,tail,words);
+        if (!overlap) {
+            rsxFlushBuffer(context);
+            if (!waitGet(tail)) return false;
+        }
         rsxSetJumpCommand(context, queueOffset);
         context->current = queueStart;
         rsxFlushBuffer(context);
+        if (overlap) {
+            *guarded=true;
+            return true;
+        }
         return waitGet(queueOffset);
     }
 
@@ -189,11 +196,25 @@ struct Display {
                                 GCM_COLOR_MASK_B | GCM_COLOR_MASK_A);
     }
 
-    int queueFlip(unsigned back, uint32_t serial)
+    bool addScanout()
     {
+        const uint32_t bytes=h*pitch;
+        void* extra=reserveLocal(bytes,&color[2]);
+        if (!extra) return false;
+        if (!gcmSetDisplayBuffer(2,color[2],pitch,w,h)) return true;
+        rsxFree(extra);
+        used-=bytes;
+        return false;
+    }
+
+    int queueFlip(unsigned back, uint32_t serial, bool overlap=false)
+    {
+        // Order any final unflushed vertex appends before the display API
+        // can publish its command stream. Ordinary PUTs use rsxFlushBuffer.
+        __asm__ volatile("sync" ::: "memory");
         const int rc = gcmSetFlip(context, back);
         if (rc != 0) return rc;
-        gcmSetWaitFlip(context);
+        if (!overlap) gcmSetWaitFlip(context);
         submitFence(serial);
         return 0;
     }

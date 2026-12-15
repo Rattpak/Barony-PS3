@@ -5,6 +5,9 @@
 #include "src/engine/voxel_mesh.hpp"
 #include "world_corners.hpp"
 #include "world_cover.hpp"
+#if defined(__PPU__) || defined(BARONY_TEST_WORLD_MASK)
+#include "world_batch.hpp"
+#endif
 #include "metrics/render_cost.hpp"
 #ifdef BARONY_PS3_DEBUG_PROFILE
 #include "game.hpp"
@@ -25,7 +28,18 @@ using Vec=std::array<float,4>;
 struct Vertex : gpu::Vertex { gpu::Bias bias{}; };
 picking::Sample* pick=nullptr;
 #ifdef BARONY_PS3_DEBUG_PROFILE
-struct PassCost { unsigned calls,vertices,us; };
+struct PassCost {
+    unsigned calls,vertices;
+    uint64_t duration;
+    unsigned us() const {
+#ifdef __PPU__
+        static const auto frequency=sysGetTimebaseFrequency();
+        return unsigned(duration*1000000ull/frequency);
+#else
+        return unsigned(duration);
+#endif
+    }
+};
 struct QueryCost {
     PassCost before;
     uint64_t start;
@@ -44,6 +58,16 @@ uint64_t timeUs() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 #endif
 }
+// Accumulate raw time-base ticks per pass and convert only when emitting
+// a sample. Hundreds of individual calls to the system clock per frame
+// otherwise add work to the path being measured.
+uint64_t drawClock() {
+#ifdef __PPU__
+    return __builtin_ppc_get_timebase();
+#else
+    return timeUs();
+#endif
+}
 struct DrawCost {
     PassCost& pass;
     unsigned count;
@@ -51,9 +75,9 @@ struct DrawCost {
     DrawCost(Pipeline k,unsigned n)
         :pass(pick ? cost.selection : k==Pipeline::World ? cost.world :
               k==Pipeline::Voxel ? cost.voxel : k==Pipeline::Sprite ? cost.sprite : cost.ui),
-         count(n),start(timeUs()){}
+         count(n),start(drawClock()){}
     ~DrawCost() {
-        pass.us+=unsigned(timeUs()-start);
+        pass.duration+=drawClock()-start;
         if(!count) return; // include culling cost, count only submitted geometry
         ++pass.calls;
         pass.vertices+=count;
@@ -324,8 +348,99 @@ struct GridLighting {
 };
 
 #if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
-struct QuadStats { unsigned tries,retained,same,used; } quadStats{};
+struct QuadStats { unsigned tries,retained,same,used,masked,skipped,relit,inside,outside; } quadStats{};
+void recordMask(unsigned n,unsigned kept) {
+    quadStats.masked+=n;
+    quadStats.skipped+=n-kept;
+    if(scene_check::request>=0 && !scene_check::reference) scene_check::worldResults+=n-kept;
+}
 #endif
+
+#if (defined(__PPU__) || defined(BARONY_TEST_WORLD_MASK)) && !defined(BARONY_PS3_CPU_MODELS)
+// The Labyrinth mesh numbers select cache slots, not assumed shapes. Prove
+// the actual local geometry under this exact linear transform fits the
+// worker envelope. Translation is checked separately on every draw.
+bool fitsCell(unsigned type,voxels::View mesh,const Values& m) {
+    struct Pose {
+        unsigned revision,count;
+        float linear[12];
+        bool fits;
+    };
+    static Pose cache[6][4]{};
+    const unsigned yaw=std::fabs(m[0])>.5f ? unsigned(m[0]<0) : 2u+unsigned(m[2]<0);
+    auto& pose=cache[type][yaw];
+    const auto revision=voxels::store.revision();
+    if(pose.revision==revision && pose.count==mesh.count &&
+       !std::memcmp(pose.linear,m.v,sizeof pose.linear)) return pose.fits;
+    pose.count=mesh.count; pose.revision=revision;
+    std::memcpy(pose.linear,m.v,sizeof pose.linear);
+    pose.fits=false;
+    if(m[3]!=0 || m[7]!=0 || m[11]!=0) return false;
+    for(float a:pose.linear) if(!(std::fabs(a)<=2.f)) return false;
+    auto box=bounds(mesh);
+    for(unsigned k=0;k<3;++k)
+        if(box.low[k]<-128 || box.high[k]>128) return false;
+    auto local=m;
+    local[12]=local[13]=local[14]=0;
+    box.transform(local);
+    for(unsigned k=0;k<3;++k) {
+        const float radius=k==1 ? (type<2 ? 65.f : 33.f) : 17.f;
+        if(!(box.low[k]>=-radius && box.high[k]<=radius)) return false;
+    }
+    return pose.fits=true;
+}
+
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
+bool checkCell(unsigned code,voxels::View mesh,const Values* u) {
+    // Verify one common separating plane for all corners under both the
+    // combined hardware matrix and the streamed three-step CPU transform.
+    const auto box=bounds(mesh);
+    const auto mvp=models::product(u[Proj],models::product(u[View],u[Model]));
+    unsigned planes=15;
+    for(unsigned i=0;i<8;++i) {
+        Vec point=box.low;
+        for(unsigned k=0;k<3;++k) if(i&(1u<<k)) point[k]=box.high[k];
+        for(auto clip:{mul(mvp,point),mul(u[Proj],mul(u[View],mul(u[Model],point)))}) {
+            if(code==WORLD_IN) {
+                for(unsigned k=0;k<3;++k) if(!(std::fabs(clip[k])<clip[3])) return false;
+            } else {
+                const float edge=clip[3]+.1f;
+                planes&=(clip[0]>edge)|((clip[0]<-edge)<<1)|((clip[1]>edge)<<2)|((clip[1]<-edge)<<3);
+            }
+        }
+    }
+    return planes!=0;
+}
+#endif
+
+unsigned sceneryCell(voxels::View mesh,const Values* u) {
+    const unsigned type=(ctx.array&0xffffffu)-1215;
+    if(type>=6 || scene_check::reference) return 0;
+    const auto& m=u[Model];
+    if(m[13]!=(type<2 ? -16.f : 47.f) || m[15]!=1) return 0;
+    const unsigned code=world::batch.classify(m.v,u[View].v,u[Proj].v,type<2);
+    if(!code || (code==WORLD_IN && cover::world.size) || !fitsCell(type,mesh,m)) return 0;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
+    static unsigned hits=0,checks=0,bad=0;
+    ++hits;
+    if(hits<=8 || hits%97==0 || scene_check::request>=0) {
+        ++checks;
+        if(!checkCell(code,mesh,u)) { ++bad; scene_check::failed=true; }
+    }
+    if(hits==1 || hits%4096==0 || bad) {
+        char line[96];
+        std::snprintf(line,sizeof line,"BNY_SCENERY hits=%u checked=%u bad=%u\n",hits,checks,bad);
+        platform::log(line);
+    }
+    if(bad) return 0;
+    if(scene_check::request>=0) ++scene_check::sceneryResults;
+    if(code==WORLD_IN) ++quadStats.inside;
+    else ++quadStats.outside;
+#endif
+    return code;
+}
+#endif
+
 // A 4x4 world chunk samples at most 6x6 RGBA texels. If the view and
 // those exact float bits have not changed, submit the same packed quads
 // with today's GPU state. Global lightmap uploads can change every tick.
@@ -337,10 +452,15 @@ struct alignas(128) QuadBatch {
     Values view,proj;
     Vec factor,bias,add;
     float texels[6*6*4];
+    // A removed face has base 255. Every other entry points to the
+    // first of its four retained vertices (0..252). Fits in the padding
+    // before vertices, including the compacted draw count.
+    uint8_t base[corners::batch/6];
+    unsigned kept;
     alignas(128) gpu::Vertex vertices[corners::batch/6*4];
 
     bool reuse(const Source& s,const Values* u,const Texture& t,unsigned n,
-               gpu::Vertex*& destination,bool& relight) {
+               gpu::Vertex*& destination,bool& relight,bool eligible,bool fresh) {
         unsigned x,z,dx,dz;
         if(!s.plan->lightBounds(t.w,t.h,x,z,dx,dz)) return false;
 #if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
@@ -361,7 +481,10 @@ struct alignas(128) QuadBatch {
 #if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
         ++quadStats.same;
 #endif
-        relight=count==n && epoch==corners::contextEpoch &&
+        // A first-frame fallback can only populate a full stream.
+        // Rebuild it when the actual mask arrives. Never reuse a cropped
+        // layout for disabled culling, a reflected winding or a small view.
+        relight=count==n && (kept==n/6*4 ? !fresh : eligible) && epoch==corners::contextEpoch &&
                 pos==s.pos.version && uv==s.uv.version && rgb==s.rgb.version;
         if(relight && width==t.w && height==t.h &&
            !std::memcmp(factor.data(),u[Factor].v,sizeof factor) &&
@@ -371,6 +494,7 @@ struct alignas(128) QuadBatch {
             while(i<dz && !std::memcmp(texels+step*i,row+4*t.w*i,bytes)) ++i;
             if(i==dz) return true;
         }
+        if(!relight) kept=n/6*4;
         count=n; epoch=corners::contextEpoch;
         pos=s.pos.version; uv=s.uv.version; rgb=s.rgb.version;
         width=t.w; height=t.h;
@@ -600,6 +724,103 @@ struct Batch {
             flush();
         }
     }
+    template<bool white>
+    void tileVertex(gpu::Vertex& v,unsigned i,unsigned ref,GridLighting& grid,const gpu::Vertex* duplicate) {
+        auto* dst=reinterpret_cast<unsigned char*>(&v);
+        constexpr unsigned uvOffset=offsetof(gpu::Vertex,u);
+        constexpr unsigned rgbOffset=offsetof(gpu::Vertex,r);
+        if(duplicate) {
+            const auto* src=reinterpret_cast<const unsigned char*>(duplicate);
+            std::memcpy(dst,src,uvOffset);
+            std::memcpy(dst+rgbOffset,src+rgbOffset,sizeof v-rgbOffset);
+#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(__PPU__)
+            ++corners::hits;
+#endif
+        } else if(const auto* scale=grid.sample(ref)) {
+            const auto clip=worldClips.get(ref,source.pos.bytes+i*12);
+            Vec rgb={1,1,1,1};
+            if constexpr(!white) std::memcpy(rgb.data(),source.rgb.bytes+i*12,12);
+            v.x=clip[0]; v.y=clip[1]; v.z=clip[2]; v.w=clip[3];
+            for(unsigned k=0;k<4;++k) {
+                rgb[k]*=(*scale)[k];
+                rgb[k]+=u[Add][k];
+            }
+            v.r=rgb[0]; v.g=rgb[1]; v.b=rgb[2]; v.a=rgb[3];
+#ifdef BARONY_TEST_WORLD_CHUNKS
+            ++corners::direct;
+#endif
+        } else {
+            v=convert<true>(i);
+            return;
+        }
+        constexpr unsigned uvSize=2*sizeof(float);
+        static_assert(rgbOffset-uvOffset==uvSize);
+        std::memcpy(dst+uvOffset,source.uv.bytes+i*uvSize,uvSize);
+    }
+#if defined(__PPU__) || defined(BARONY_TEST_WORLD_MASK)
+    template<bool white>
+    void filteredWorld(const uint16_t* refs,unsigned n,GridLighting& grid,const uint32_t* drop,
+                       gpu::Vertex* output,QuadBatch* retained) {
+        // A dropped face can own a corner used by a visible one. The
+        // first surviving duplicate then supplies the same XYZ/RGB and
+        // always uses its own original UV. No vertex is re-ordered.
+        static_assert(corners::batch/6==WORLD_FACES && WORLD_FACES*4==256);
+        uint8_t emitted[256];
+        std::memset(emitted,255,sizeof emitted);
+        unsigned next=0;
+        worldClips.begin(u);
+        for(unsigned q=0;q<n;++q) {
+            if(retained) retained->base[q]=drop[q] ? 255 : uint8_t(next);
+            if(drop[q]) continue;
+            for(unsigned j=q*4;j<q*4+4;++j) {
+                const unsigned owner=refs[j]<j ? refs[j] : j;
+                const unsigned prior=emitted[owner];
+                const unsigned i=j+2*((j+1)/4);
+                tileVertex<white>(output[next],i,refs[owner],grid,prior==255 ? nullptr : &output[prior]);
+                emitted[owner]=uint8_t(next++);
+            }
+        }
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
+        recordMask(n,next/4);
+#endif
+        if(retained) retained->kept=next;
+        if(next) {
+            BNY_RENDER_TIMER(Upload);
+            ok=gpu::drawQuads(state,output,next,scene);
+        }
+    }
+#endif
+    template<bool white,bool filtered>
+    void relightWorld(const uint16_t* refs,unsigned n,GridLighting& grid,QuadBatch& batch) {
+        // Move just RGB/alpha. Sharing a position never implies sharing
+        // UVs, nor does it imply the original owner survived the mask.
+        auto* output=batch.vertices;
+        for(unsigned q=0;q<n;++q) {
+            const unsigned base=filtered ? batch.base[q] : q*4;
+            if(base==255) continue;
+            for(unsigned k=0;k<4;++k) {
+                const unsigned j=q*4+k, ref=refs[j];
+                if(ref<j) {
+                    const unsigned owner=filtered ? batch.base[ref/4] : ref&~3u;
+                    if(owner!=255) {
+                        std::memcpy(&output[base+k].r,&output[owner+(ref&3)].r,sizeof(Vec));
+                        continue;
+                    }
+                }
+                Vec rgb={1,1,1,1};
+                if constexpr(!white) {
+                    const unsigned i=j+2*((j+1)/4);
+                    std::memcpy(rgb.data(),source.rgb.bytes+i*12,12);
+                }
+                const auto& scale=*grid.sample(ref<j ? refs[ref] : ref);
+                for(unsigned c=0;c<4;++c) {
+                    rgb[c]*=scale[c];
+                    rgb[c]+=u[Add][c];
+                }
+                std::memcpy(&output[base+k].r,rgb.data(),sizeof rgb);
+            }
+        }
+    }
     // The ordinary opaque dungeon path needs neither animated atlas lookups
     // nor a second bias stream. Keep both matrix multiplies and the final
     // Add, including its signed-zero behavior, in convert() order.
@@ -612,44 +833,52 @@ struct Batch {
                 ++quadStats.tries;
 #endif
                 bool relight=false;
-                if(batchFor(source).reuse(source,u,*grid.light,end,output,relight)) {
+                auto& batch=batchFor(source);
+#if defined(__PPU__) || defined(BARONY_TEST_WORLD_MASK)
+                const bool eligible=world::batch.active && state.cullBack && !state.frontCW &&
+                    state.viewport.w>=1024 && state.viewport.h>=600;
+                const auto* mask=eligible ? world::batch.select(source.plan->quadSlot,source.pos.bytes,
+                        source.pos.version,end/6,u[View].v,u[Proj].v) : nullptr;
+#else
+                constexpr bool eligible=false;
+                constexpr const uint32_t* mask=nullptr;
+#endif
+                if(batch.reuse(source,u,*grid.light,end,output,relight,eligible,mask!=nullptr)) {
                     BNY_RENDER_TIMER(Upload);
 #if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
                     ++quadStats.used;
+                    if(batch.kept!=end/6*4) recordMask(end/6,batch.kept/4);
 #endif
 #ifdef BARONY_TEST_WORLD_CHUNKS
                     ++corners::reusedChunks;
 #endif
-                    ok=gpu::drawQuads(state,output,end/6*4,scene);
+                    if(batch.kept) ok=gpu::drawQuads(state,output,batch.kept,scene);
                     return;
                 }
                 if(relight) {
                     // Same projected vertices, new lighting. lightBounds
                     // verified every non-duplicate has a grid coordinate.
                     // Retain all clip and UV bytes, including signed zeros.
-                    const unsigned n=end/6*4;
-                    for(unsigned j=0;j<n;++j) {
-                        const unsigned prior=refs[j];
-                        if(prior<j) {
-                            std::memcpy(&output[j].r,&output[prior].r,sizeof(Vec));
-                        } else {
-                            Vec rgb={1,1,1,1};
-                            if constexpr(!white) {
-                                const unsigned i=j+2*((j+1)/4);
-                                std::memcpy(rgb.data(),source.rgb.bytes+i*12,12);
-                            }
-                            const auto& scale=*grid.sample(prior);
-                            for(unsigned k=0;k<4;++k) {
-                                rgb[k]*=scale[k];
-                                rgb[k]+=u[Add][k];
-                            }
-                            std::memcpy(&output[j].r,rgb.data(),sizeof rgb);
-                        }
+                    if(batch.kept!=end/6*4) {
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
+                        recordMask(end/6,batch.kept/4);
+                        ++quadStats.relit;
+#endif
+#ifdef BARONY_TEST_WORLD_CHUNKS
+                        if(batch.kept) ++corners::filteredRelights;
+#endif
+                        relightWorld<white,true>(refs,end/6,grid,batch);
+                    } else relightWorld<white,false>(refs,end/6,grid,batch);
+                    if(batch.kept) {
+                        BNY_RENDER_TIMER(Upload);
+                        ok=gpu::drawQuads(state,output,batch.kept,scene);
                     }
-                    BNY_RENDER_TIMER(Upload);
-                    ok=gpu::drawQuads(state,output,n,scene);
                     return;
                 }
+#if defined(__PPU__) || defined(BARONY_TEST_WORLD_MASK)
+                if(mask) return filteredWorld<white>(refs,end/6,grid,mask,output,
+                                                     output==vertices ? nullptr : &batch);
+#endif
             }
         }
         worldClips.begin(u);
@@ -662,39 +891,7 @@ struct Batch {
                 // ABC, ACD becomes ABCD. Skip two inputs before each D,
                 // mapping 0,1,2,3 to 0,1,2,5 without a per-vertex branch.
                 const unsigned i=quads ? r+2*((r+1)/4) : r;
-                auto& v=output[j];
-                auto* dst=reinterpret_cast<unsigned char*>(&v);
-                constexpr unsigned uvOffset=offsetof(gpu::Vertex,u);
-                constexpr unsigned rgbOffset=offsetof(gpu::Vertex,r);
-                if(prior<j) {
-                    // Only position and color are shared. Copy each pair
-                    // of floats together and write each UV exactly once.
-                    const auto* src=reinterpret_cast<const unsigned char*>(&output[prior]);
-                    std::memcpy(dst,src,uvOffset);
-                    std::memcpy(dst+rgbOffset,src+rgbOffset,sizeof v-rgbOffset);
-#if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(__PPU__)
-                    ++corners::hits;
-#endif
-                } else if(const auto* scale=grid.sample(prior)) {
-                    const auto clip=worldClips.get(prior,source.pos.bytes+i*12);
-                    Vec rgb={1,1,1,1};
-                    if constexpr(!white) std::memcpy(rgb.data(),source.rgb.bytes+i*12,12);
-                    v.x=clip[0]; v.y=clip[1]; v.z=clip[2]; v.w=clip[3];
-                    for(unsigned k=0;k<4;++k) {
-                        rgb[k]*=(*scale)[k];
-                        rgb[k]+=u[Add][k];
-                    }
-                    v.r=rgb[0]; v.g=rgb[1]; v.b=rgb[2]; v.a=rgb[3];
-#ifdef BARONY_TEST_WORLD_CHUNKS
-                    ++corners::direct;
-#endif
-                } else {
-                    v=convert<true>(i);
-                    continue;
-                }
-                constexpr unsigned uvSize=2*sizeof(float);
-                static_assert(rgbOffset-uvOffset==uvSize);
-                std::memcpy(dst+uvOffset,source.uv.bytes+i*uvSize,uvSize);
+                tileVertex<white>(output[j],i,prior,grid,prior<j ? &output[prior] : nullptr);
             }
             if constexpr(quads) {
                 BNY_RENDER_TIMER(Upload);
@@ -872,6 +1069,14 @@ void setPickSample(picking::Sample* sample){
 #endif
 }
 bool pickingActive(){return pick!=nullptr;}
+#if defined(__PPU__) || defined(BARONY_TEST_WORLD_MASK)
+void beginWorldMasks() {
+    auto* s=ctx.bound;
+    if(!pick && !scene_check::reference && s && s->kind==Pipeline::World && !s->dithered)
+        world::batch.begin(s->u[View].v,s->u[Proj].v,corners::contextEpoch);
+}
+void endWorldMasks() { world::batch.end(); }
+#endif
 #ifdef BARONY_PS3_DEBUG_PROFILE
 void profilePick(unsigned tick,const picking::Rect& camera) {
     static unsigned index=0,lines=0,lastUID=0;
@@ -948,11 +1153,11 @@ void profileFrame(unsigned tick,bool menu) {
             "BNY_DRAW f=%u t=%u menu=%d w=%u,%u,%u v=%u,%u,%u s=%u,%u,%u "
             "ui=%u,%u,%u pick=%u,%u,%u model=%u,%u light=%u,%u,%u peak=%u factor=%u "
             "cache=%u,%u,%u,%u,%u fifo=%u,%u,%u culled=%u,%u\n",
-            frame,tick,int(menu),cost.world.calls,cost.world.vertices,cost.world.us,
-            cost.voxel.calls,cost.voxel.vertices,cost.voxel.us,
-            cost.sprite.calls,cost.sprite.vertices,cost.sprite.us,
-            cost.ui.calls,cost.ui.vertices,cost.ui.us,
-            cost.selection.calls,cost.selection.vertices,cost.selection.us,
+            frame,tick,int(menu),cost.world.calls,cost.world.vertices,cost.world.us(),
+            cost.voxel.calls,cost.voxel.vertices,cost.voxel.us(),
+            cost.sprite.calls,cost.sprite.vertices,cost.sprite.us(),
+            cost.ui.calls,cost.ui.vertices,cost.ui.us(),
+            cost.selection.calls,cost.selection.vertices,cost.selection.us(),
             cost.peakModel,cost.peakVertices,cost.camera[0],cost.camera[1],cost.camera[2],
             cost.peakLight,cost.factor,cache.hits-previous.hits,cache.misses-previous.misses,
             cache.uploaded-previous.uploaded,cache.used,cache.wraps-previous.wraps,
@@ -975,9 +1180,15 @@ void profileFrame(unsigned tick,bool menu) {
                 sample.us(Matrix),sample.us(metrics::render_cost::Light),sample.us(Submit),sample.us(Cull),
                 sample.us(World),sample.calls[Upload],sample.us(Upload));
             platform::log(line);
+            std::snprintf(line,sizeof line,"BNY_MODELCOST f=%u faces=%u blocks=%u emit=%u calls=%u\n",
+                frame,sample.us(Faces),sample.us(Blocks),sample.us(MeshDraw),sample.calls[MeshDraw]);
+            platform::log(line);
             if(quadStats.tries) {
                 std::snprintf(line,sizeof line,"BNY_QUADS f=%u tested=%u bounded=%u fixed=%u reused=%u\n",
                     frame,quadStats.tries,quadStats.retained,quadStats.same,quadStats.used);
+                platform::log(line);
+                std::snprintf(line,sizeof line,"BNY_WORLD_MASK f=%u faces=%u skipped=%u relit=%u in=%u out=%u\n",
+                    frame,quadStats.masked,quadStats.skipped,quadStats.relit,quadStats.inside,quadStats.outside);
                 platform::log(line);
             }
         }
@@ -1045,9 +1256,18 @@ void submit(GLenum mode, GLint first, GLsizei count) {
 #ifndef BARONY_PS3_CPU_MODELS
         if(!pick && first==0 && b.source.model.data && end==b.source.model.vertexCount()) {
             BNY_RENDER_TIMER(Submit);
+#ifdef __PPU__
+            roof::startVoxels();
+#endif
             BNY_RENDER_TIMER(Cull);
-            const auto mvp=models::product(b.u[Proj],models::product(b.u[View],b.u[Model]));
-            if(bounds(b.source.model).offscreen(mvp,b.u,&b.state,end)) {
+#if defined(__PPU__) || defined(BARONY_TEST_WORLD_MASK)
+            const unsigned code=sceneryCell(b.source.model,b.u);
+            const bool outside=code==WORLD_OUT,inside=code==WORLD_IN;
+#else
+            constexpr bool outside=false,inside=false;
+#endif
+            const auto mvp=outside ? Values{} : models::product(b.u[Proj],models::product(b.u[View],b.u[Model]));
+            if(outside || (!inside && bounds(b.source.model).offscreen(mvp,b.u,&b.state,end))) {
 #ifdef BARONY_PS3_DEBUG_PROFILE
                 ++cost.culledCalls;
                 cost.culledVertices+=count;

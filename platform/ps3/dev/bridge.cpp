@@ -2,6 +2,7 @@
 #include "game_adapter.hpp"
 #include "protocol.hpp"
 #include "../gpu/gpu.hpp"
+#include "../spu/timing.hpp"
 #include <cstdlib>
 #include <cstdio>
 #include <sys/systime.h>
@@ -17,6 +18,8 @@ constexpr uint64_t second=1000000;
 struct Sample {
     GameStats game;
     unsigned frame, rate10, meanUs, worstUs;
+    spu::Window timing;
+    unsigned elapsed, intervals;
 };
 struct Line { char text[288]; };
 struct Reply { unsigned id; bool ok; char text[240]; };
@@ -116,18 +119,27 @@ struct Peer {
                 p.audio,p.saves,p.rimages,p.rtext);
             if (size <= 0 || size >= int(sizeof pools)) pools[0] = 0;
         }
+        char timing[192]{};
+        const auto& t = s.timing;
+        if (t.valid && s.elapsed) {
+            const int size = std::snprintf(timing, sizeof timing,
+                ",\"spu\":{\"us\":%u,\"frames\":%u,\"view\":%u,\"roof\":%u,"
+                "\"voxel\":%u,\"wait\":%u,\"peak\":%u,\"jobs\":%u,\"missed\":%u}",
+                s.elapsed,s.intervals,t.viewUs,t.roofUs,t.voxelUs,t.waitUs,t.peakUs,t.jobs,t.missed);
+            if (size <= 0 || size >= int(sizeof timing)) timing[0] = 0;
+        }
         send("stats","\"build\":\"%s\",\"state\":\"%s\",\"map\":\"%s\",\"region\":\"%s\","
              "\"level\":%d,\"seed\":%u,\"ticks\":%u,\"frame\":%u,\"fps\":%u.%u,"
              "\"ms\":%u.%03u,\"max_ms\":%u.%03u,\"drops\":%u,"
              "\"xdr_free\":%u,\"xdr_total\":%u,\"spu_jobs\":%s,"
              "\"hp\":%d,\"max_hp\":%d,\"mp\":%d,\"max_mp\":%d,\"secret\":%u,\"cheats\":%u,"
              "\"cheats_control\":%u,\"screenshot\":true,\"xmb\":true,\"draws\":%u,\"triangles\":%u,\"uploads\":%u,\"waits\":%u,\"wait_us\":%llu,"
-             "\"textures\":%u,\"rsx_used\":%u,\"rsx_total\":%u%s}",
+             "\"textures\":%u,\"rsx_used\":%u,\"rsx_total\":%u%s%s}",
              build,state,name,region,g.level,g.seed,g.ticks,s.frame,s.rate10/10,s.rate10%10,
              s.meanUs/1000,s.meanUs%1000,s.worstUs/1000,s.worstUs%1000,drops.load(),
              g.xdr_free,g.xdr_total,spu,g.hp,g.max_hp,g.mp,g.max_mp,g.secret,g.cheats,
              unsigned(g.cheats_control),g.draws,g.triangles,g.uploads,g.waits,g.wait_us,
-             g.textures,g.rsx_used,g.rsx_total,pools);
+             g.textures,g.rsx_used,g.rsx_total,pools,timing);
     }
     // Network-order integers are native on the big-endian PPU. One
     // selective retry window per pass bounds the cost of a busy client.
@@ -283,7 +295,12 @@ void frame() {
     ++frameCount;
     if (!subscribed.load()) { start=0; return; }
     const auto now=sysGetSystemTime();
-    if (!start) { previous=start=now; worst=intervals=0; return; }
+    if (!start) {
+        previous=start=now;
+        worst=intervals=0;
+        spu::takeWindow(); // Discard activity before the current subscription.
+        return;
+    }
     const uint64_t elapsed=now-start;
     if (now-previous>worst) worst=unsigned(now-previous);
     previous=now;
@@ -294,6 +311,9 @@ void frame() {
     s.rate10=unsigned((intervals*10*second+elapsed/2)/elapsed);
     s.meanUs=unsigned(elapsed/intervals);
     s.worstUs=worst;
+    s.timing=spu::takeWindow();
+    s.elapsed=elapsed <= UINT32_MAX ? unsigned(elapsed) : 0;
+    s.intervals=intervals;
     sample(s.game);
     if (!samples.push(s)) ++drops;
     start=now;

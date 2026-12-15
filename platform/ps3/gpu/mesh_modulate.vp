@@ -1,0 +1,9 @@
+!!ARBvp1.0
+DP4 result.position.x, vertex.position, c[0];
+DP4 result.position.y, vertex.position, c[1];
+DP4 result.position.z, vertex.position, c[2];
+DP4 result.position.w, vertex.position, c[3];
+DP4 result.texcoord[0].x, vertex.position, c[7];
+DP4 result.texcoord[0].y, vertex.position, c[8];
+MUL result.color, vertex.color, c[9];
+END

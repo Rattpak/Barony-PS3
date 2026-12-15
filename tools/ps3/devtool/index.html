@@ -63,8 +63,25 @@
         <div class="plot"><canvas id="chart" aria-label="Recent FPS values"></canvas></div>
       </section>
       <section class="panel hardware">
-        <div class="head"><h2>Hardware</h2><span id="spu" title="Jobs reported by Barony. This does not measure SPU utilization.">SPU jobs —</span></div>
+        <div class="head"><h2>Hardware</h2><span id="spu" title="SPU results accepted since Barony started">SPU jobs —</span></div>
         <div class="memory">
+          <div id="spuMeter" hidden>
+            <label for="spuLoad">
+              <span id="spuName">SPU<span> worker</span></span>
+              <strong id="spuBusy"></strong>
+              <span id="spuMix">
+                <span id="spuView" title="Visibility checks"></span>
+                <span id="spuRoof" title="Roof occlusion checks"></span>
+                <span id="spuVoxel" title="Voxel rendering tasks on the SPU"></span>
+              </span>
+            </label>
+            <progress max="100" value="0" id="spuLoad"></progress>
+            <div class="spuDetails">
+              <span id="spuWait" title="Mean time the PPU spent waiting for the SPU per frame"></span>
+              <span id="spuPeak" title="Longest timed SPU job in this sample"></span>
+              <span id="spuMissed" title="Jobs abandoned by the PPU in this sample"></span>
+            </div>
+          </div>
           <label for="xdr">XDR memory<span id="xdr_txt">—</span></label>
           <progress max="1" value="0" id="xdr"></progress>
           <label for="rsx">RSX memory<span id="rsx_txt">—</span></label>

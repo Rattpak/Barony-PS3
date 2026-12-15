@@ -4843,6 +4843,14 @@ void Player::WorldUI_t::handleTooltips()
 			Entity* closestTooltip = nullptr;
 			Entity* parent = nullptr;
 			real_t dist = 10000.0;
+#ifdef BARONY_PS3
+			// Most world markers are far away. Bound all possible ranges in
+			// tooltipInRange before resolving parent UIDs or checking factions.
+			// Keep the original exact distance and line trace for candidates.
+			const real_t reach = (FollowerMenu[player].followerMenuIsOpen()
+				|| CalloutMenu[player].calloutMenuIsOpen()) ? 256.0 :
+				(cast_animation[player].active ? 64.0 : std::max(24.0, double(TOUCHRANGE)));
+#endif
 			for ( node_t* node = map.worldUI->first; node; node = node->next )
 			{
 				Entity* tooltip = (Entity*)node->element;
@@ -4854,6 +4862,13 @@ void Player::WorldUI_t::handleTooltips()
 				{
 					continue;
 				}
+#ifdef BARONY_PS3
+				if ( playerEntity && (fabs(tooltip->x - playerEntity->x) > reach
+					|| fabs(tooltip->y - playerEntity->y) > reach) )
+				{
+					continue;
+				}
+#endif
 				parent = uidToEntity(tooltip->parent);
 				if ( parent && parent->flags[INVISIBLE] 
 					&& !(parent->behavior == &actMonster && 

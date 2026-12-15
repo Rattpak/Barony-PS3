@@ -20,7 +20,7 @@ builds=(sanitized optimized)
 if [[ -n "${BENCHMARK_CORNERS:-}" ]]; then builds+=(corners); fi
 for build in "${builds[@]}"; do
     if [[ "$build" == sanitized ]]; then
-        mode=(-O1 -g -DBARONY_PS3_DEBUG_PROFILE -DBARONY_TEST_WORLD_CHUNKS -I"$out"
+        mode=(-O1 -g -DBARONY_PS3_DEBUG_PROFILE -DBARONY_TEST_WORLD_CHUNKS -DBARONY_TEST_WORLD_MASK -I"$out"
               -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
     elif [[ "$build" == corners ]]; then
         mode=(-O2 -DBARONY_PS3_DEBUG_PROFILE -DBARONY_TEST_WORLD_CHUNKS -I"$out")
@@ -31,7 +31,7 @@ for build in "${builds[@]}"; do
     "$out/$build" | tee "$out/$build.log"
     g++ "${flags[@]}" "${mode[@]}" "$src/render_tests/world_cover.cpp" -o "$out/cover-$build"
     "$out/cover-$build"
-    for check in roof_grid roof_cover roof_worker roof_models voxel_cache; do
+    for check in world_frustum roof_grid roof_cover roof_worker roof_models voxel_cache spu_timing voxel_worker voxel_batch; do
         g++ "${flags[@]}" "${mode[@]}" "$src/render_tests/$check.cpp" -o "$out/$check-$build"
         "$out/$check-$build"
     done

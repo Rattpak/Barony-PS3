@@ -2,10 +2,12 @@
 // The normal walk replay selects and verifies the copied save first.
 struct LabyrinthProbe {
     bool enabled = false, fixed = false, route = false, capture = false, east = false;
+    bool track = false;
     int initialHP = 0;
     double tileX = -1, tileY = -1, yaw = 0, pitch = 0;
     unsigned index = 0, frame = 0, tick = 0, pair = 0;
     barony::gpu::Stats gpu{};
+    barony::gpu::detail::FlipState previousFlip{};
     Clock::time_point started{};
     enum Phase { Setup, Warmup, Measure, Readback } phase = Setup;
 
@@ -22,12 +24,12 @@ struct LabyrinthProbe {
 
     // sweep|fixed tileX tileY yawDegrees pitchDegrees capture(0|1)
     // Tile centers are n + 0.5. Use -1 -1 to keep the original spawn.
-    // With capture=1, revisit five angles only after collecting all FPS
-    // samples. The first looks up from the saved spawn at the nearby arch.
+    // Revisit five angles after timing, then compare a moving East frame.
+    // The first looks up from the saved spawn at the nearby arch.
     struct Check { double x, y, yaw, pitch; };
     static constexpr Check checks[] = {
         {30.5,17.5,57,-15}, {25.15,15.10,188,10.5}, {43.5,13.5,135,10.5},
-        {31.5,39.5,180,10.5}, {43.5,13.5,90,10.5}
+        {31.5,39.5,180,10.5}, {43.5,13.5,90,10.5}, {43.5,13.5,135,10.5}
     };
     // route -1 -1 0 0 0 uses the fixed positions for this map seed.
     bool configure() {
@@ -41,7 +43,8 @@ struct LabyrinthProbe {
         if (!valid || std::sscanf(line, "%5s %lf %lf %lf %lf %1u %c",
                 mode, &tileX, &tileY, &yaw, &pitch, &readback, &extra) != 6) return false;
         fixed = !std::strcmp(mode, "fixed");
-        east = !std::strcmp(mode, "east");
+        track = !std::strcmp(mode, "track");
+        east = track || !std::strcmp(mode, "east");
         route = east || !std::strcmp(mode, "route");
         if (route) {
             if (east && readback) return false;
@@ -150,7 +153,14 @@ struct LabyrinthProbe {
             if (stats[0]->HP < initialHP) stats[0]->HP = initialHP;
             // Repeat the three east sight lines, then move along the open
             // strip and turn. This fourth window also exercises cold caches.
-            if (east && index == 3 && phase == Measure) {
+            if (pair==6 && phase==Warmup) {
+                // Change the camera every frame, even without a simulation tick.
+                // Force the new generation to consume predictions from motion.
+                const double angle=std::chrono::duration<double>(Clock::now()-started).count()*2.;
+                tileX=43.5+1.25*std::sin(angle);
+                actor.yaw=(112.5+22.5*std::cos(angle))*PI/180.;
+                actor.bNeedsRenderPositionInit=true;
+            } else if (east && index == 3 && phase == Measure) {
                 const double angle = (ticks - tick) * 2.0 * PI / 150.;
                 tileX = 43.5 + 1.25 * std::sin(angle);
                 actor.yaw = (112.5 + 22.5 * std::cos(angle)) * PI / 180.;
@@ -172,12 +182,21 @@ struct LabyrinthProbe {
         if (pair) {
             if (phase == Warmup) {
                 if (us < 550000) return;
+                barony::scene_check::voxelResults=0;
+                barony::scene_check::worldResults=0;
+                barony::scene_check::sceneryResults=0;
                 barony::scene_check::request = int(pair-1);
                 phase = Readback;
                 return;
             }
             if (barony::scene_check::failed) return fail("scene_capture");
             if (barony::scene_check::request >= 0) return;
+            std::printf("BNY_SCENE_VOXELS pair=%u results=%u\n",pair-1,barony::scene_check::voxelResults);
+            std::printf("BNY_SCENE_WORLD pair=%u skipped=%u\n",pair-1,barony::scene_check::worldResults);
+            if (pair==6 && !barony::scene_check::voxelResults) return fail("unexercised_voxel_batch");
+            if (pair==6 && !barony::scene_check::worldResults) return fail("unexercised_world_batch");
+            std::printf("BNY_SCENE_CELLS pair=%u results=%u\n",pair-1,barony::scene_check::sceneryResults);
+            if (pair==6 && !barony::scene_check::sceneryResults) return fail("unexercised_scenery");
             if (++pair <= sizeof checks / sizeof checks[0]) return face(actor);
             return advance(Step::Quit);
         }
@@ -188,9 +207,12 @@ struct LabyrinthProbe {
             frame = barony::metrics::detail::recorder.frameNumber();
             tick = ticks;
             gpu = barony::gpu::stats();
+            previousFlip=barony::gpu::detail::flipState;
             return;
         }
-        if (us < (fixed || east ? 6000000 : route ? 1600000 : 2000000)) return;
+        // Keep the short East comparison intact. The track variant holds
+        // the same movement for six full sweeps, with live AI throughout.
+        if (us < (track && index==3 ? 18000000 : fixed || east ? 6000000 : route ? 1600000 : 2000000)) return;
         const unsigned end = barony::metrics::detail::recorder.frameNumber();
         const auto totals = barony::gpu::stats();
         if (!frame || end <= frame || ticks == tick || totals.failures != gpu.failures)
@@ -206,6 +228,20 @@ struct LabyrinthProbe {
             unsigned((totals.draws - gpu.draws) / n), (unsigned long long)((totals.waitUs - gpu.waitUs) / n));
         if (size <= 0 || size >= int(sizeof info)) return fail("probe_overflow");
         barony::platform::milestone("progress", true, info);
+        // Count actual completed display changes over the same window.
+        // A 60 Hz submission loop can still miss individual refreshes.
+        const auto& shown=barony::gpu::detail::flipState;
+        const auto& prev=previousFlip;
+        std::printf("BNY_PACING i=%u flips=%u us=%lld cadence=%u,%u,%u,%u backend_us=%llu scanout_us=%llu\n",
+            index,shown.completed-prev.completed,(long long)(shown.lastUs-prev.lastUs),
+            shown.single-prev.single,shown.doubled-prev.doubled,
+            shown.longer-prev.longer,shown.invalid-prev.invalid,
+            (unsigned long long)(shown.backendUs-prev.backendUs),
+            (unsigned long long)(shown.scanoutUs-prev.scanoutUs));
+        std::printf("BNY_QUEUE i=%u phase_us=%llu missed_us=%llu behind=%u unknown=%u\n",
+            index,(unsigned long long)(shown.queuePhaseUs-prev.queuePhaseUs),
+            (unsigned long long)(shown.missedPhaseUs-prev.missedPhaseUs),
+            shown.behind-prev.behind,shown.unknownPhase-prev.unknownPhase);
         auto& cover=barony::render::cover::world;
         const auto& roof=barony::render::roof::layer;
         unsigned cells=0;

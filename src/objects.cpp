@@ -13,6 +13,9 @@
 #include <new>
 #include "entity.hpp"
 #include "messages.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/light_layers.hpp"
+#endif
 
 /*-------------------------------------------------------------------------------
 
@@ -125,6 +128,9 @@ void lightDeconstructor(void* data)
 		if (light->tiles != nullptr) {
             const auto lightsize = (light->radius * 2 + 1) * (light->radius * 2 + 1);
             const auto mapsize = map.width * map.height;
+#ifdef BARONY_PS3
+            const bool packed = !light->index && barony::render::light::packed<MAXPLAYERS + 1>(lightmaps, light->tiles);
+#endif
 			for (int y = 0; y < light->radius * 2; y++) {
 				for (int x = 0; x < light->radius * 2; x++) {
                     const auto soff = y + x * (light->radius * 2 + 1);
@@ -145,6 +151,12 @@ void lightDeconstructor(void* data)
                     if (doff < 0 || doff >= mapsize) {
                         continue;
                     }
+#ifdef BARONY_PS3
+                    if (packed) {
+                        barony::render::light::apply<MAXPLAYERS + 1, true>(lightmaps, doff, s);
+                        continue;
+                    }
+#endif
                     if (light->index) {
                         auto& d = lightmaps[light->index][doff];
                         d.x -= s.x;

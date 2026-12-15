@@ -2692,6 +2692,9 @@ void glDrawWorld(view_t* camera, int mode)
         GL_CHECK_ERR(glUniform4fv(shader.uniform("uCameraPos"), 1, cameraPos));
     }
     
+#if defined(BARONY_PS3) && defined(__PPU__)
+    if(mode==REALCOLORS && !intro) barony::render::beginWorldMasks();
+#endif
     const bool ditheringDisabled = ticks - ditherDisabledTime < TICKS_PER_SECOND;
     
     // update chunk dithering & mark chunks for rebuilding
@@ -2706,6 +2709,15 @@ void glDrawWorld(view_t* camera, int mode)
         return false;
     };
     std::set<std::pair<int, Chunk*>> chunksToBuild;
+#ifdef BARONY_PS3
+    // Reuse this camera's fade decisions in both the near depth pass and
+    // the color pass. Rebuilding a chunk changes its buffers, not its fade.
+    // Keep indices in map order and do not retain pointers to chunk data.
+    struct VisibleChunk { unsigned index; int fade; };
+    static std::vector<VisibleChunk> visibleDraws;
+    visibleDraws.clear();
+    visibleDraws.reserve(chunks.size());
+#endif
     for (int index = 0; index < chunks.size(); ++index) {
         auto& chunk = chunks[index];
         auto& dither = chunk.dithering[camera];
@@ -2719,6 +2731,9 @@ void glDrawWorld(view_t* camera, int mode)
             }
         }
         if (dither.value) {
+#ifdef BARONY_PS3
+            visibleDraws.push_back({unsigned(index),dither.value});
+#endif
             if (chunk.isDirty(map)) {
                 chunksToBuild.emplace(0, &chunk);
             }
@@ -2787,32 +2802,39 @@ void glDrawWorld(view_t* camera, int mode)
         reinterpret_cast<const float*>(&camera->projview));
     if (barony::render::cover::world.recording) {
         worldShader.bind();
-        for (auto& chunk : chunks) {
+        for (const auto draw : visibleDraws) {
+            if (draw.fade != Chunk::Dither::MAX) continue;
+            auto& chunk = chunks[draw.index];
             if (camera->x < chunk.x-2. || camera->x > chunk.x+chunk.w+2. ||
                 camera->y < chunk.y-2. || camera->y > chunk.y+chunk.h+2.) continue;
-            if (chunk.dithering[camera].value==10 && !chunkOutside(camera->projview,chunk))
-                chunk.draw();
+            if (!chunkOutside(camera->projview,chunk)) chunk.draw();
         }
         barony::render::cover::world.recording=false;
         if (fov>0 && fov<=100 && camera->winh>0 && camera->winw<=2*camera->winh)
             barony::render::roof::layer.begin(map.width,map.height,camera->x,-camera->z,camera->y,
                 reinterpret_cast<const float*>(&camera->projview));
     }
-#endif
+    const bool reference = barony::scene_check::reference;
+    const auto drawCount = reference ? chunks.size() : visibleDraws.size();
+    for (size_t index = 0; index < drawCount; ++index) {
+        auto& chunk = chunks[reference ? index : visibleDraws[index].index];
+        const int fade = reference ? chunk.dithering[camera].value : visibleDraws[index].fade;
+#else
     for (auto& chunk : chunks) {
-        auto& dither = chunk.dithering[camera];
-        if (dither.value) {
+        const int fade = chunk.dithering[camera].value;
+#endif
+        if (fade) {
 #ifdef BARONY_PS3
             if (!barony::scene_check::reference && mode == REALCOLORS && chunkOutside(camera->projview, chunk)) continue;
 #endif
             if (mode == REALCOLORS) {
-                if (dither.value == 10) {
+                if (fade == 10) {
                     worldShader.bind();
                     chunk.draw();
                 } else {
                     worldDitheredShader.bind();
                     GL_CHECK_ERR(glUniform1f(worldDitheredShader.uniform("uDitherAmount"),
-                        (float)((uint32_t)1 << (dither.value - 1)) / (1 << (Chunk::Dither::MAX / 2 - 1))));
+                        (float)((uint32_t)1 << (fade - 1)) / (1 << (Chunk::Dither::MAX / 2 - 1))));
                     chunk.draw();
                 }
             } else {
@@ -2822,6 +2844,9 @@ void glDrawWorld(view_t* camera, int mode)
     }
     
 #ifdef BARONY_PS3
+#ifdef __PPU__
+    barony::render::endWorldMasks();
+#endif
     barony::render::roof::layer.finish();
 #endif
     // draw clouds

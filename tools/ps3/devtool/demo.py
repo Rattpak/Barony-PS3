@@ -22,7 +22,10 @@ def sample(n):
                 fps=fps, ms=round(1000 / fps, 1), max_ms=round(1080 / fps + 3 + wave, 1),
                 frame=n * 14, drops=0, xdr_free=64102400 + int(wave * 1500000),
                 xdr_total=227540992, rsx_used=176160768, rsx_total=249561088,
-                textures=87883776, pools=pools, spu_jobs=0, draws=19348 * n, triangles=1126580 * n,
+                textures=87883776, pools=pools, spu_jobs=32*n,
+                spu=dict(us=500000, frames=14, view=int(4500+900*wave), roof=540,
+                         voxel=int(6300+1800*wave), wait=147, peak=755, jobs=32, missed=0),
+                draws=19348 * n, triangles=1126580 * n,
                 uploads=574 * n, waits=42 * n, wait_us=38240 * n)
 
 

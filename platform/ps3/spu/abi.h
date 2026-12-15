@@ -6,7 +6,9 @@
 // The effective addresses are fixed at thread startup.
 enum {
     BARONY_SPU_CHUNK = 16 * 1024,
-    BARONY_SPU_PARAMS = 256
+    BARONY_SPU_PARAMS = 256,
+    // Reply words 0 and 4 are the completion and early opacity tickets.
+    BARONY_SPU_TICKS = 8
 };
 
 typedef struct {

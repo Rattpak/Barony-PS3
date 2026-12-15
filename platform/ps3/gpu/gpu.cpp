@@ -53,9 +53,13 @@ struct Device {
     Display display;
     detail::CommandState commands;
     const uint32_t *submitted;
+    const uint32_t *writableEnd;
     bool started, ready, dirtyTextures, usingBias, touched;
-    unsigned back, cursor, frameWords;
+    detail::Rotation buffers;
+    int64_t flipStamp;
+    unsigned cursor, frameWords;
 #ifndef NDEBUG
+    unsigned asyncWraps,wrapDrains;
     unsigned eyeWidth;
     detail::DeferredFrame deferred;
 #endif
@@ -64,6 +68,7 @@ struct Device {
     Texture textures[slots + 1]; // zero is the null handle and list terminator
     Texture *target;
     Vertex *stream;
+    uint8_t streamLocation=GCM_LOCATION_RSX;
     Bias *biases;
     uint32_t biasOffset;
     uint32_t quadOffset;
@@ -73,8 +78,8 @@ struct Device {
     Fragment solid, modulate, compose;
     Fragment sceneSolid, sceneModulate, sceneCompose;
     gcmTexture tone;
-    const rsxVertexProgram *meshProgram, *identityProgram, *directProgram;
-    void *meshCode, *identityCode, *directCode;
+    const rsxVertexProgram *meshProgram, *identityProgram, *directProgram, *modulateProgram;
+    void *meshCode, *identityCode, *directCode, *modulateCode;
     mesh::Vertex *meshStream;
     mesh::detail::Cache meshCache;
     mesh::Stats meshStats;
@@ -83,7 +88,7 @@ struct Device {
 #ifndef NDEBUG
     uint64_t indexedVertices,flatVertices;
     uint64_t modelInputs,skippedInputs,extraSpans;
-    uint64_t identityInputs,directInputs;
+    uint64_t identityInputs,directInputs,modulateInputs;
     unsigned rejectedModels;
 #endif
     bool usingMesh;
@@ -183,10 +188,38 @@ bool fail(const char *stage, int code = 0, bool terminal = false)
 bool reserveNow(unsigned words)
 {
     if (arenaOverflow) return fail("fifo_callback", arenaOverflow, true);
-    if (display.context->current >= display.queueStart && display.context->current < display.context->end &&
-        unsigned(display.context->end - display.context->current) > words) return true;
+    const auto* cursor=display.context->current;
+    if (cursor>=display.queueStart && cursor<device.writableEnd &&
+        unsigned(device.writableEnd-cursor)>words) return true;
     const uint64_t begin = sysGetSystemTime();
-    if (!display.reserveCommands(words)) return fail("fifo_rewind", words, true);
+    if (device.writableEnd!=display.context->end) {
+        // GET was in the last quarter when we issued the jump. Seeing
+        // it in the prefix now proves that it has crossed the old tail.
+        if (cursor<display.queueStart || cursor>=device.writableEnd)
+            return fail("fifo_guard",words,true);
+        const unsigned tail=display.queueOffset+4*unsigned(cursor-display.queueStart);
+        if (!detail::arena::consumedJump(display.control->get,tail)) {
+            rsxFlushBuffer(display.context);
+            if (!display.waitGet(tail)) return fail("fifo_guard_timeout",words,true);
+            ++device.counters.waits;
+            device.counters.waitUs+=sysGetSystemTime()-begin;
+#ifndef NDEBUG
+            ++device.wrapDrains;
+#endif
+        }
+        __asm__ volatile("sync" ::: "memory");
+        device.writableEnd=display.context->end;
+        if (unsigned(device.writableEnd-cursor)>words) return true;
+    }
+    bool guarded=false;
+    if (!display.reserveCommands(words,device.buffers.triple ? &guarded : nullptr))
+        return fail("fifo_rewind", words, true);
+    if (guarded) {
+        device.writableEnd=display.queueStart+detail::arena::prefixWords;
+#ifndef NDEBUG
+        ++device.asyncWraps;
+#endif
+    }
     device.submitted = display.queueStart;
     ++detail::queueStats.wraps;
     detail::queueStats.waitUs += sysGetSystemTime() - begin;
@@ -280,7 +313,7 @@ bool synchronize(bool flip)
     const uint64_t begin = sysGetSystemTime();
     device.serial = FlipState::next(device.serial);
     if (flip) {
-        const int rc = display.queueFlip(device.back, device.serial);
+        const int rc = display.queueFlip(device.buffers.back, device.serial);
         if (rc) return fail("flip", rc, true);
     } else {
         display.submitFence(device.serial);
@@ -304,18 +337,19 @@ void bindStreamBase(uint32_t offset)
 {
     auto *ctx = display.context;
     rsxBindVertexArrayAttrib(ctx, 0, 0, offset, sizeof(Vertex),
-                            4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+                            4, GCM_VERTEX_DATA_TYPE_F32, device.streamLocation);
     rsxBindVertexArrayAttrib(ctx, 8, 0, offset + offsetof(Vertex, u),
-                            sizeof(Vertex), 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+                            sizeof(Vertex), 2, GCM_VERTEX_DATA_TYPE_F32, device.streamLocation);
     rsxBindVertexArrayAttrib(ctx, 3, 0, offset + offsetof(Vertex, r),
-                            sizeof(Vertex), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+                            sizeof(Vertex), 4, GCM_VERTEX_DATA_TYPE_F32, device.streamLocation);
 }
 
 void selectProgram(bool bias, bool model=false, MeshPath path=MeshPath::Standard)
 {
     auto *ctx = display.context;
     if (model) {
-        if (path==MeshPath::Direct) rsxLoadVertexProgram(ctx,device.directProgram,device.directCode);
+        if (path==MeshPath::Modulate) rsxLoadVertexProgram(ctx,device.modulateProgram,device.modulateCode);
+        else if (path==MeshPath::Direct) rsxLoadVertexProgram(ctx,device.directProgram,device.directCode);
         else if (path==MeshPath::Identity) rsxLoadVertexProgram(ctx,device.identityProgram,device.identityCode);
         else rsxLoadVertexProgram(ctx,device.meshProgram,device.meshCode);
         device.meshPath=path;
@@ -419,12 +453,12 @@ void bindState(const State &state, const detail::Layout &layout, const Texture *
 
 bool beginFrame()
 {
-    // In stream mode the RSX WaitFlip and backend label precede all of
-    // these commands, even when the PPU is still recording ahead of RSX.
+    // With two surfaces WaitFlip protects scanout. With three the free
+    // surface is distinct from both the front and pending surfaces.
     // Reserve early to move a potential FIFO rewind ahead of scene submission.
     if (!reserveNow(device.frameWords)) return false;
     device.commands.reset();
-    display.setTarget(device.back);
+    display.setTarget(device.buffers.back);
     device.touched = false;
     auto *ctx = display.context;
     __asm__ volatile("sync" ::: "memory");
@@ -454,9 +488,31 @@ bool finishFlip()
     const uint64_t start = sysGetSystemTime();
     const uint32_t serial = flip.stream ? device.serial : FlipState::next(device.serial);
     if (!display.wait(serial)) return fail("flip_timeout", serial, true);
+    // A backend label protects the previous stream lane and textures.
+    // In triple-buffer mode also confirm scanout before reusing a surface
+    // or requesting another flip. A timestamp change is unambiguous with
+    // one outstanding flip. The new frame can already be rendering here.
+#ifndef NDEBUG
+    const uint64_t backend=sysGetSystemTime();
+#endif
+    if (device.buffers.triple) {
+        for (;;) {
+            const auto stamp=gcmGetLastFlipTime();
+            if (stamp>device.flipStamp && stamp>0) {
+                device.flipStamp=stamp;
+                break;
+            }
+            if (uint64_t(sysGetSystemTime())-start>=1500000)
+                return fail("scanout_timeout",serial,true);
+            sysUsleep(100);
+        }
+    }
     const uint64_t end = sysGetSystemTime();
 #ifndef NDEBUG
-    flip.complete(start, end, gcmGetLastFlipTime(), gcmGetVBlankCount());
+    flip.backendUs+=backend-start;
+    flip.scanoutUs+=end-backend;
+    flip.complete(start, end, device.buffers.triple ? device.flipStamp : gcmGetLastFlipTime(),
+                  gcmGetVBlankCount());
 #else
     flip.pending = false;
 #endif
@@ -529,12 +585,31 @@ bool init()
     // A failed handoff after the first submitted command is terminal.
     const int result = useArena && device.frameWords==detail::normalFrameWords ? startArena(io) : 6;
     if (result<0) return fail("fifo_switch", result, true);
-    device.stream = static_cast<Vertex *>(
-        display.reserveLocal(streamSize * sizeof(Vertex), &device.vertexOffset));
+    device.writableEnd=display.context->end;
+    constexpr unsigned base=detail::arena::vertices;
+    static_assert(!base || (base%256==0 &&
+        base+sizeof(Vertex)*streamSize+65536<=detail::arena::scratch));
+    if (base && detail::arena::active) {
+        device.stream=reinterpret_cast<Vertex*>(static_cast<unsigned char*>(io)+base);
+        device.vertexOffset=base;
+        device.streamLocation=GCM_LOCATION_CELL;
+    } else {
+        device.stream = static_cast<Vertex *>(
+            display.reserveLocal(streamSize * sizeof(Vertex), &device.vertexOffset));
+    }
     if (!device.stream) return fail("stream_alloc");
     device.biases = static_cast<Bias *>(display.reserveLocal(streamSize * sizeof(Bias), &device.biasOffset));
     if (!device.biases) return fail("bias_alloc");
     detail::flipState.configure(useStream, detail::arena::active);
+    bool triple=detail::flipState.stream;
+#ifndef NDEBUG
+    triple=triple && enabled("/app_home/flip-triple.txt");
+#endif
+    device.buffers.triple=triple && display.addScanout();
+#ifndef NDEBUG
+    std::printf("BNY_SCAN buffers=%u stream_xdr=%u\n",device.buffers.triple ? 3u : 2u,
+                unsigned(device.streamLocation==GCM_LOCATION_CELL));
+#endif
     if (detail::flipState.stream) device.frameWords = detail::normalFrameWords;
 #ifndef NDEBUG
     std::printf("BNY_STREAM active=%u capacity=%u\n", unsigned(detail::flipState.stream),
@@ -560,6 +635,9 @@ bool init()
     device.directProgram = reinterpret_cast<const rsxVertexProgram *>(mesh_directProgram);
     rsxVertexProgramGetUCode(device.directProgram, &device.directCode, &bytes);
     if (!device.directCode || !bytes) return fail("mesh_direct_program");
+    device.modulateProgram = reinterpret_cast<const rsxVertexProgram *>(mesh_modulateProgram);
+    rsxVertexProgramGetUCode(device.modulateProgram, &device.modulateCode, &bytes);
+    if (!device.modulateCode || !bytes) return fail("mesh_modulate_program");
     device.lit = reinterpret_cast<const rsxVertexProgram *>(litProgram);
     rsxVertexProgramGetUCode(device.lit, &device.litCode, &bytes);
     if (!device.litCode || !bytes || !loadFragment(device.solid, solidProgram) ||
@@ -591,7 +669,6 @@ bool init()
     }
     for (unsigned i = 1; i < slots; ++i) device.textures[i].next = i + 1;
     device.freeHead = 1;
-    device.back = 1;
     if (!beginFrame()) return false;
     device.ready = true;
     return clear({}, 0xff000000, true, true);
@@ -739,7 +816,7 @@ bool bindTarget(uint32_t handle)
         rsxSetSurface(ctx, &surface);
         target->lastUse = pending;
     } else {
-        display.setTarget(device.back);
+        display.setTarget(device.buffers.back);
     }
     for (unsigned i = 0; i < 8; ++i)
         rsxSetViewportClip(ctx, i, targetWidth(), targetHeight());
@@ -805,7 +882,7 @@ static bool drawBatch(const State &state, const Vertex *vertices, size_t count, 
     if (!reserveState(256, state, scene)) return false;
     bindState(state, layout, texture, bias != nullptr, scene);
     const unsigned capacity = detail::flipState.capacity(streamSize);
-    const unsigned lane = detail::flipState.first(streamSize,device.back);
+    const unsigned lane = detail::flipState.first(streamSize,device.buffers.lane);
     while (count) {
         if (capacity-device.cursor < (quads ? 4u : 3u) && !synchronize(false)) return false;
         // Flat draws use up to 192 batch words. Indexed draws use at most
@@ -820,7 +897,11 @@ static bool drawBatch(const State &state, const Vertex *vertices, size_t count, 
             memcpy(device.biases + first, bias, chunk * sizeof(Bias));
             bias += chunk;
         }
-        __asm__ volatile("sync" ::: "memory");
+        // Only the new append-only range was written. The commands below
+        // cannot be fetched until PUT advances. librsx rsxFlushBuffer
+        // executes hwsync before publishing PUT, including at jumps and
+        // fences. Do not serialize the PPU once per sprite or UI quad.
+        __asm__ volatile("" ::: "memory");
         // A previous draw can fetch the cache line containing the start of
         // this range before the PPU appends it. Six 40-byte vertices leave
         // the next quad 16 bytes short of a 256-byte boundary. Invalidate
@@ -839,7 +920,10 @@ static bool drawBatch(const State &state, const Vertex *vertices, size_t count, 
         } else {
             rsxDrawVertexArray(display.context, GCM_TYPE_TRIANGLES, first, chunk);
         }
-        submitCommands();
+        // The full-screen GUI composite is usually the last draw. Put its
+        // fragments in flight while the PPU finishes the HUD and polls the
+        // preceding flip, even when the last batch is under 512 words.
+        submitCommands(texture && texture->depthOffset && !device.target && chunk==6);
         if (texture) texture->lastUse = FlipState::next(device.serial);
         if (device.target) device.target->lastUse = FlipState::next(device.serial);
         device.cursor += quads ? span.advance : chunk;
@@ -938,10 +1022,11 @@ mesh::Result mesh::draw(const State &state, const Source &source, const Transfor
     }
     if (!reserveState(512, state, scene)) return Result::Failed;
     const auto path=detail::selectPath(device.fastMesh,texture!=nullptr,source,transform);
-    bindState(state,layout,texture,texture!=nullptr,scene,true,path);
+    bindState(state,layout,texture,texture && path!=MeshPath::Modulate,scene,true,path);
     if (path!=MeshPath::Standard) {
         rsxLoadVertexProgramParameterBlock(ctx,0,4,&transform.rows[0][0]);
-        rsxLoadVertexProgramParameterBlock(ctx,7,path==MeshPath::Direct?5:6,&transform.rows[7][0]);
+        const unsigned rows=path==MeshPath::Modulate ? 3 : path==MeshPath::Direct ? 5 : 6;
+        rsxLoadVertexProgramParameterBlock(ctx,7,rows,&transform.rows[7][0]);
     } else rsxLoadVertexProgramParameterBlock(ctx,0,13,&transform.rows[0][0]);
     const auto& entry=cache.find(source);
     const auto* visible=source.visible;
@@ -969,6 +1054,7 @@ mesh::Result mesh::draw(const State &state, const Source &source, const Transfor
         (entry.indexed ? device.indexedVertices : device.flatVertices)+=chunk;
         if (path!=MeshPath::Standard) device.identityInputs+=chunk;
         if (path==MeshPath::Direct) device.directInputs+=chunk;
+        if (path==MeshPath::Modulate) device.modulateInputs+=chunk;
 #endif
         device.touched = true;
         // At most 8 base words, 10 aligned index words and 192 batch words.
@@ -996,7 +1082,7 @@ bool readTargetPixels(uint32_t handle, Rect rect, uint8_t *rgba, size_t pitch)
     if (handle && (!t || !t->depthOffset)) return fail("read_handle", handle);
     const int w = t ? t->info.width : width(), h = t ? t->info.height : height();
     const uint32_t stride = t ? t->info.pitch : display.pitch;
-    const uint32_t offset = t ? t->info.offset : display.color[device.back];
+    const uint32_t offset = t ? t->info.offset : display.color[device.buffers.back];
     if (!rgba || !detail::validRows(rect.w, rect.h, pitch) || rect.x < 0 || rect.y < 0 ||
         rect.x > w - rect.w || rect.y > h - rect.h) return fail("read_range");
     if (!synchronize(false)) return false;
@@ -1051,7 +1137,7 @@ static bool transferCurrent(Consume consume)
     if (gcmAddressToOffset(scratch, &destination) || destination != detail::arena::scratch)
         return fail("capture_offset");
     const auto *t = device.target;
-    const uint32_t source = t ? t->info.offset : display.color[device.back];
+    const uint32_t source = t ? t->info.offset : display.color[device.buffers.back];
     const uint32_t pitch = t ? t->info.pitch : display.pitch;
     const uint32_t row = targetWidth() * 4;
     const auto transfer = [&](int y, int count) {
@@ -1140,13 +1226,17 @@ bool betweenFrames()
 bool repeatFrame()
 {
     if (!betweenFrames() || !reserve(64)) return false;
-    // The preceding WaitFlip protects both buffers. Use the explicit copy
+    // The last submitted surface is read-only here. Use the explicit copy
     // commands (as in transferCurrent) and order the following 3D clears
     // after the copy. No CPU readback or extra full-size texture.
     auto *ctx = display.context;
+    // With three buffers the previous color writes may still be in
+    // flight. Order the copy engine behind their backend completion.
+    if (device.buffers.triple && detail::flipState.pending)
+        rsxSetWaitLabel(ctx, Display::kFence, device.serial);
     rsxSetTransferDataMode(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL);
     rsxSetTransferDataFormat(ctx, display.pitch, display.pitch, display.w * 4, display.h, 1, 1);
-    rsxSetTransferDataOffset(ctx, display.color[device.back], display.color[device.back ^ 1]);
+    rsxSetTransferDataOffset(ctx, display.color[device.buffers.back], display.color[device.buffers.submitted]);
     rsxSetReferenceCommand(ctx, display.control->ref + 1);
     device.commands.reset();
     device.touched = true;
@@ -1174,7 +1264,11 @@ bool present()
         const uint64_t queued = sysGetSystemTime();
 #endif
         const uint32_t serial = FlipState::next(device.serial);
-        const int rc = display.queueFlip(device.back, serial);
+        if (device.buffers.triple && !device.flipStamp) {
+            const auto baseline=gcmGetLastFlipTime();
+            if (baseline>0) device.flipStamp=baseline;
+        }
+        const int rc = display.queueFlip(device.buffers.back, serial, device.buffers.triple);
         if (rc) return fail("flip", rc, true);
 #ifndef NDEBUG
         flip.submit(queued);
@@ -1182,7 +1276,7 @@ bool present()
 #else
         flip.pending = true;
 #endif
-        device.back ^= 1;
+        device.buffers.advance();
         device.touched = false;
         if (flip.stream) {
             // The previous lane has already drained. Retire only the lane
@@ -1200,7 +1294,7 @@ bool present()
     device.eyeWidth = detail::toneEntries;
 #endif
     if (!device.ready || !synchronize(true)) return false;
-    device.back ^= 1;
+    device.buffers.advance();
     return beginFrame();
 }
 
@@ -1209,10 +1303,11 @@ void shutdown()
 #ifndef NDEBUG
     device.deferred.discard();
     if (device.ready && device.modelInputs) {
-        std::printf("BNY_MESH fast=%u identity=%llu submitted=%llu direct=%llu\n",
+        std::printf("BNY_MESH fast=%u identity=%llu submitted=%llu direct=%llu modulate=%llu\n",
                     unsigned(device.fastMesh),static_cast<unsigned long long>(device.identityInputs),
                     static_cast<unsigned long long>(device.modelInputs-device.skippedInputs),
-                    static_cast<unsigned long long>(device.directInputs));
+                    static_cast<unsigned long long>(device.directInputs),
+                    static_cast<unsigned long long>(device.modulateInputs));
         std::printf("BNY_FACES skipped=%llu inputs=%llu extra=%llu\n",
                     static_cast<unsigned long long>(device.skippedInputs),
                     static_cast<unsigned long long>(device.modelInputs),
@@ -1237,6 +1332,8 @@ void shutdown()
 #ifndef NDEBUG
     const auto& t = detail::flipState;
     if (t.stream) {
+        std::printf("BNY_WRAP all=%u guarded=%u drains=%u\n",
+            display.wraps,device.asyncWraps,device.wrapDrains);
         std::printf("BNY_STREAM present=%u update=%u fence=%u allocation=%u\n",
                     t.atPresent,t.atUpdate,t.atFence,t.atAllocation);
     }

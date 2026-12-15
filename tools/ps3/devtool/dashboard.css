@@ -91,6 +91,15 @@ progress::-webkit-progress-bar { background:#303743; }
 progress::-webkit-progress-value { background:currentColor; }
 progress::-moz-progress-bar { background:currentColor; }
 #rsx { color:#b0a0d7; }
+#spuMeter { margin-bottom:10px; }
+#spuMeter label { flex-wrap:wrap; justify-content:flex-start; gap:2px 8px; }
+#spuBusy { color:var(--accent); font-size:13px; letter-spacing:0; }
+#spuMix { display:flex; gap:10px; margin-left:auto; }
+#spuLoad { color:var(--accent); margin:4px 0; }
+.spuDetails { display:flex; justify-content:space-between; flex-wrap:wrap; gap:2px 6px; }
+#spuMeter span { font-size:12px; white-space:nowrap; }
+#spuMeter #spuName,#spuMeter #spuName span { font:inherit; color:inherit; text-transform:inherit; letter-spacing:inherit; }
+#spuMissed.warn { color:var(--warning); }
 #memoryPanel { --tone:var(--muted); }
 #memoryPanel [data-tone=ok] { --tone:#72d99a; }
 #memoryPanel [data-tone=watch] { --tone:#e6d36f; }
@@ -217,6 +226,14 @@ progress::-moz-progress-bar { background:currentColor; }
 #networkPanel:not([hidden]) + footer #route::before { content:"Telemetry "; }
 footer { min-height:var(--bottom); flex-wrap:wrap; color:var(--dim); gap:4px 24px; padding:7px 0; font-size:12px; }
 #freshness { margin-left:auto; }
+@media (max-height:1010px) and (min-width:981px) {
+  #spuMeter { margin-bottom:5px; }
+  #spuLoad { margin:3px 0 2px; }
+  #spuMeter:not([hidden]) ~ progress { margin-top:3px; }
+  #spuMeter:not([hidden]) ~ #xdr { margin-bottom:5px; }
+  .hardware:has(#spuMeter:not([hidden])) .gpu { padding:6px 0; row-gap:4px; }
+  .hardware:has(#spuMeter:not([hidden])) .gpu b { font-size:14px; line-height:1.2; }
+}
 @media (max-height:820px) and (min-width:981px) {
   :root { --top:47px; --scene:65px; --bottom:32px; --gap:10px; --graphs:242px; --inset:13px; }
   .head { min-height:39px; }
@@ -229,6 +246,9 @@ footer { min-height:var(--bottom); flex-wrap:wrap; color:var(--dim); gap:4px 24p
   #memoryPanel p { padding-block:7px; }
   #notice { padding-top:4px; } main:has(#notice:not([hidden])) .scene { min-height:54px; }
 }
+@media (max-width:1279px) {
+  #spuName span { display:none; }
+}
 @media (max-width:1150px) {
   :root { --gap:10px; --inset:12px; }
   .wrap { width:97%; }
@@ -237,6 +257,8 @@ footer { min-height:var(--bottom); flex-wrap:wrap; color:var(--dim); gap:4px 24p
   .filters,.logs .head { gap:5px; }
   .search input { width:115px; }
   .gpu label { font-size:10.5px; }
+  #spuMeter label { font-size:11px; letter-spacing:0; column-gap:6px; }
+  #spuMeter span { font-size:11px; }
   .row { gap:9px; }
   #poolTable { font-size:12px; }
   #poolTable tbody td,#poolTable tbody th { padding:6px 7px; }
@@ -274,7 +296,8 @@ footer { min-height:var(--bottom); flex-wrap:wrap; color:var(--dim); gap:4px 24p
 @media (max-width:775px) {
   :root { --top:54px; }
   .dashboard { display:flex; flex-direction:column; }
-  .chart { height:267px; } .hardware { height:268px; } .logs { height:var(--terminal); }
+  .chart { height:267px; } .hardware { min-height:268px; } .logs { height:var(--terminal); }
+  .memory { padding-block:10px; }
   .controls { height:340px; }
   .scene { flex-wrap:wrap; margin:13px 0; }
   .location { flex:1; } .context { width:100%; justify-content:space-between; gap:6px; }

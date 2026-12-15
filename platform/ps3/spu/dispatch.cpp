@@ -1,5 +1,9 @@
 #include "dispatch.hpp"
 #include "abi.h"
+#ifdef BARONY_PS3_DEVTOOL
+#include "voxel.h"
+#include "timing.hpp"
+#endif
 #include <sys/spu.h>
 #include <sys/systime.h>
 #include <cstdio>
@@ -25,6 +29,19 @@ sys_spu_thread_t worker;
 bool attempted, running, enabled, pending;
 uint32_t ticket;
 unsigned completed;
+#ifdef BARONY_PS3_DEVTOOL
+Timing timing;
+uint64_t frequency;
+
+// Called only after acquiring the matching ticket, before reusing command.
+void recordDuration()
+{
+    if (!timing.outstanding) return;
+    int32_t kind;
+    std::memcpy(&kind, command.params, sizeof kind);
+    timing.complete(kind == BARONY_ROOF, reply[BARONY_SPU_TICKS], kind == BARONY_VOXEL);
+}
+#endif
 
 bool check(const char* stage, int rc)
 {
@@ -79,6 +96,9 @@ bool start()
         stop();
         return false;
     }
+#ifdef BARONY_PS3_DEVTOOL
+    frequency = sysGetTimebaseFrequency();
+#endif
     enabled = true;
     return true;
 }
@@ -103,8 +123,21 @@ void stop()
 bool ready()
 {
     // Abandoned jobs keep the buffers until the SPU acknowledges the ticket.
-    return enabled && !pending && __atomic_load_n(reply, __ATOMIC_ACQUIRE) == ticket;
+    if (!enabled || pending || __atomic_load_n(reply, __ATOMIC_ACQUIRE) != ticket) return false;
+#ifdef BARONY_PS3_DEVTOOL
+    recordDuration();
+#endif
+    return true;
 }
+
+#ifdef BARONY_PS3_DEVTOOL
+Window takeWindow()
+{
+    if (timing.outstanding && __atomic_load_n(reply, __ATOMIC_ACQUIRE) == ticket)
+        recordDuration();
+    return timing.take(enabled ? frequency : 0);
+}
+#endif
 
 void* input() { return source; }
 const void* output() { return result; }
@@ -133,6 +166,9 @@ bool submit(unsigned count, unsigned inputStride, unsigned outputStride,
         return false;
     }
     pending = true;
+#ifdef BARONY_PS3_DEVTOOL
+    timing.outstanding = true;
+#endif
     return true;
 }
 
@@ -144,13 +180,31 @@ bool finish(unsigned timeoutUs)
     if (!pending) return false;
     pending = false;
     if (reply[0] != ticket) {
-        if (!timeoutUs) return false;
+        if (!timeoutUs) {
+#ifdef BARONY_PS3_DEVTOOL
+            ++timing.missed;
+#endif
+            return false;
+        }
         const auto begin = sysGetSystemTime();
         while (reply[0] != ticket) {
-            if (sysGetSystemTime() - begin >= timeoutUs) return false;
+            const auto elapsed = sysGetSystemTime() - begin;
+            if (elapsed >= timeoutUs) {
+#ifdef BARONY_PS3_DEVTOOL
+                timing.wait += elapsed;
+                ++timing.missed;
+#endif
+                return false;
+            }
         }
+#ifdef BARONY_PS3_DEVTOOL
+        timing.wait += sysGetSystemTime() - begin;
+#endif
     }
     __sync_synchronize();
+#ifdef BARONY_PS3_DEVTOOL
+    recordDuration();
+#endif
     ++completed;
     return true;
 }

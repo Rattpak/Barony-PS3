@@ -163,6 +163,121 @@ void worldCorners() {
         verify(false); verify(false); verify(true);
         std::fprintf(stderr,"PASS world quad reuse, movement and live lightmap borders\n");
     }
+#ifdef BARONY_TEST_WORLD_MASK
+    {
+        // Compare every surviving triangle byte for byte with the full
+        // stream. Prove rejected faces independently, using the original
+        // clip vertices instead of the worker's packed descriptors.
+        namespace worker=barony::spu;
+        const auto invisible=[](const gpu::Vertex* q) {
+            for(float sign:{-1.f,1.f}) {
+                bool outsideX=true,outsideY=true;
+                for(unsigned i=0;i<6;++i) {
+                    outsideX&=q[i].w+sign*q[i].x<0;
+                    outsideY&=q[i].w+sign*q[i].y<0;
+                }
+                if(outsideX || outsideY) return true;
+            }
+            for(unsigned i=0;i<6;++i) if(q[i].w<=2) return false;
+            for(unsigned i:{0u,3u}) {
+                const auto x=[&](unsigned j){return double(q[i+j].x)/q[i+j].w;};
+                const auto y=[&](unsigned j){return double(q[i+j].y)/q[i+j].w;};
+                const double area=(x(1)-x(0))*(y(2)-y(0))-(y(1)-y(0))*(x(2)-x(0));
+                if(!(area<0)) return false;
+            }
+            return true;
+        };
+        glEnable(GL_CULL_FACE);
+        glFrontFace(GL_CCW);
+        cache::enabled=cache::indexed=true;
+        Mat proj{};
+        proj[0]=.97428f; proj[5]=1.73205f; proj[10]=-1.001f; proj[11]=-1; proj[14]=-4.002f;
+        matrix(p,"uProj",proj);
+        unsigned hidden=0, kept=0;
+        std::vector<gpu::Vertex> stationary;
+        for(unsigned trial=0;trial<55;++trial) {
+            // Fail the first frame after the turn, settle and reuse, then
+            // change live texels and finally disable face culling.
+            const float angle=trial<48 ? .081f*trial : .56f;
+            const float t=std::sin(angle),s=std::cos(angle);
+            Mat view=identity;
+            view[0]=view[10]=s; view[2]=t; view[8]=-t;
+            view[12]=673*t-205*s; view[14]=-205*t-673*s;
+            matrix(p,"uView",view);
+            if(trial==51) {
+                for(auto& value:light) value+=.75f;
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D,originalLight);
+                glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA32F,40,40,0,GL_RGBA,GL_FLOAT,light);
+                glActiveTexture(GL_TEXTURE0);
+            }
+            if(trial==53) glDisable(GL_CULL_FACE);
+            if(trial==54) { glEnable(GL_CULL_FACE); glFrontFace(GL_CW); }
+            const auto draws=[&](bool ref) {
+                std::vector<gpu::Vertex> all;
+                record::draws.clear();
+                barony::scene_check::reference=ref;
+                render::beginWorldMasks();
+                if(ref) CHECK(!render::world::batch.active);
+                if(trial==5 && !ref) worker::stalled=true;
+                for(unsigned i=0;i<40;++i) {
+                    const auto& chunk=chunks[i];
+                    glBindVertexArray(chunk.vao);
+                    submit(chunk.indices);
+                }
+                render::endWorldMasks();
+                worker::stalled=false;
+                CHECK(!worker::held);
+                for(const auto& draw:record::draws)
+                    all.insert(all.end(),draw.vertices.begin(),draw.vertices.end());
+                return all;
+            };
+            const auto full=draws(true);
+            worker::failJob=trial==6 || trial==48;
+            const unsigned jobs=worker::sent;
+            cache::filteredRelights=cache::reusedChunks=0;
+            const auto reduced=draws(false);
+            CHECK(!(full.size()%6) && !(reduced.size()%6));
+            if(!trial || trial==5 || trial==6 || trial==48 || trial>=53)
+                CHECK(full.size()==reduced.size());
+            if(trial>=50) CHECK(worker::sent==jobs);
+            if(trial>=49 && trial<=52) CHECK(!reduced.empty() && reduced.size()<full.size());
+            if(trial==49) stationary=reduced;
+            if(trial==50 || trial==52) {
+                CHECK(cache::reusedChunks>0 && reduced.size()==stationary.size());
+                CHECK(!std::memcmp(reduced.data(),stationary.data(),reduced.size()*sizeof(gpu::Vertex)));
+            }
+            if(trial==51) {
+                CHECK(cache::filteredRelights>0 && reduced.size()==stationary.size());
+                unsigned changed=0;
+                for(unsigned j=0;j<reduced.size();++j) {
+                    CHECK(!std::memcmp(&reduced[j],&stationary[j],offsetof(gpu::Vertex,r)));
+                    if(reduced[j].r!=stationary[j].r) ++changed;
+                }
+                CHECK(changed>100);
+                std::fprintf(stderr,"PASS world mask relit=%u changed=%u without another job\n",
+                             cache::filteredRelights,changed);
+                stationary=reduced;
+            }
+            unsigned next=0;
+            for(unsigned i=0;i<full.size();i+=6) {
+                if(next<reduced.size() &&
+                   !std::memcmp(&full[i],&reduced[next],sizeof(gpu::Vertex)*6)) {
+                    next+=6;
+                    ++kept;
+                } else {
+                    CHECK(invisible(&full[i]));
+                    ++hidden;
+                }
+            }
+            CHECK(next==reduced.size());
+        }
+        CHECK(hidden>1000 && kept>1000 && worker::consumed>10 && worker::sent==worker::consumed+1);
+        glDisable(GL_CULL_FACE);
+        glFrontFace(GL_CCW);
+        std::fprintf(stderr,"PASS world mask retained=%u skipped=%u, with late and failed jobs\n",kept,hidden);
+    }
+#endif
     // At the clamped low edge the scalar path reads the second row
     // and column even though their weights are zero.
     {

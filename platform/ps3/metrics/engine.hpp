@@ -62,7 +62,7 @@ struct Profiler {
         const auto start=d.t1StartLoop, end=d.t11End;
         const unsigned total=us(start,end);
         ++frames;
-        if(frames>8 && frames%30) {
+        if(frames>8 && frames%30 && (menu || !work.ticks || (tick-1)%100>=work.ticks)) {
             // First-use uploads can stall a slide for two or three refreshes
             // without ever reaching the general 100 ms stall threshold.
             const bool burst = !menu && total >= 20000 && work.images.builds + work.text.builds >= 8;

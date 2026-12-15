@@ -15,6 +15,18 @@ int main()
 {
     using namespace barony::gpu;
     using namespace barony::gpu::detail;
+    for (bool triple : {false,true}) {
+        Rotation r;
+        r.triple=triple;
+        for (unsigned n=0;n<1000;++n) {
+            const auto old=r;
+            r.advance();
+            CHECK(r.lane!=old.lane && r.lane<2);
+            CHECK(r.submitted==old.back && r.back!=r.submitted);
+            CHECK(r.back<(triple ? 3u : 2u));
+            CHECK(!triple || r.back!=old.submitted);
+        }
+    }
     for (unsigned flags=0;flags<8;++flags) {
         FlipState f;
 #ifndef NDEBUG
@@ -53,6 +65,14 @@ int main()
         CHECK(trial.completed==7 && trial.single==2 && trial.doubled==1 &&
               trial.longer==1 && trial.invalid==2 && trial.lastUs==stamp && trial.blanks==7);
         CHECK(trial.waitUs==7*150 && trial.ageUs==7*350);
+        FlipState deadlines;
+        for (unsigned phase : {0u,1000u,16100u,17400u}) {
+            const auto now=deadlines.lastUs+phase;
+            deadlines.submit(now);
+            deadlines.complete(now+2000,now+2050,deadlines.lastUs+(phase<10000 ? 16683 : 33367),0);
+        }
+        CHECK(deadlines.behind==1 && !deadlines.unknownPhase && deadlines.queuePhaseUs==34500 &&
+              deadlines.missedPhaseUs==33500 && deadlines.doubled==2);
         CHECK(trial.capacity(49152)==49152 && trial.first(49152,1)==0);
         trial.configure(true,true);
         CHECK(trial.capacity(49152)==24576 && trial.first(49152,0)==0 &&
@@ -83,6 +103,19 @@ int main()
     }
     {
         namespace a = barony::gpu::detail::arena;
+        const auto high=a::offset+3*a::bytes/4;
+        const auto middle=a::offset+4*a::prefixWords;
+        CHECK(a::canWrap(high,a::end-4,256));
+        CHECK(!a::canWrap(high,a::end-4,a::prefixWords));
+        CHECK(!a::canWrap(high+4,high,1));
+        CHECK(!a::canWrap(high-4,a::end-4,256));
+        CHECK(!a::canWrap(high+1,a::end-4,256));
+        CHECK(!a::consumedJump(high,middle-4));
+        CHECK(!a::consumedJump(a::offset,middle));
+        for (unsigned get=a::offset;get<a::end;get+=4) {
+            CHECK(a::consumedJump(get,middle-4)==(get<middle));
+            CHECK(!a::canWrap(get,a::end-4,256) || get>=high);
+        }
         constexpr uintptr_t io = 0x50100000, local = 0xc0000000;
         CHECK(a::effective(uintptr_t(0xffffffffc0000000ull))==local);
         CHECK(a::validMemory(io,io,a::mapping,local,245366784));
@@ -111,6 +144,11 @@ int main()
         CHECK(!a::validArena(a::offset,a::offset+1,a::end));
         CHECK(!a::validArena(a::offset,a::offset,a::scratch));
         CHECK(a::checkOffsets([](unsigned){return true;}));
+        if (a::vertices) {
+            CHECK(a::vertices>=a::end+65536);
+            CHECK(a::vertices+49152*40+65536<=a::scratch);
+            CHECK(!a::checkOffsets([](unsigned addr){return addr!=a::vertices+4092;}));
+        }
         for (const auto missing : {a::offset,0x51000u,0x5fffcu,a::end,a::scratch,a::mapping-4})
             CHECK(!a::checkOffsets([=](unsigned offset){return offset!=missing;}));
         // Exhaust every possible previous frame end. Even three complete

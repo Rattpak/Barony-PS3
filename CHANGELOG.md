@@ -1,11 +1,19 @@
 # PS3 changelog
 
+## 1.14
+
+- Improved frame pacing when moving through rooms with detailed pillars and ceilings. These areas ran close to 60 FPS at 1080p on our test PS3.
+- Moved more visibility checks to the SPU so the graphics processor draws fewer hidden surfaces.
+- Added triple buffering so the PS3 can start drawing the next frame while waiting for the display to refresh.
+- Reduced repeated work on movement, lighting, the HUD and minimap.
+- Added SPU timing by task, main processor wait time and missed jobs to the [developer console](tools/ps3/devtool/README.md#reading-the-dashboard).
+
 ## 1.13
 
-- Moved world chunk visibility and Labyrinth ceiling occlusion checks to the SPU. The PPU handles late or unavailable results.
+- Moved visibility checks for sections of the map and ceilings to the SPU. The main processor takes over if a result arrives late.
 - Reused projected geometry when only the lighting changes. Torches now reuse shadow ray paths and adjacent chunks share light samples.
 - Reduced per-frame work for stationary entities and repeated voxel models.
-- The 21-view Labyrinth run at 1080p averaged 58.35 FPS, up from 56.96. All five scene comparisons matched the full-detail reference pixel for pixel. Moving through East Hall still drops below 60 FPS.
+- Improved performance in large rooms while keeping the original lighting and model detail.
 
 ## 1.12.3
 
@@ -22,14 +30,14 @@
 ## 1.12.1
 
 - Moved visibility checks and lightmap neighbor checks to an SPU. The PPU takes over if the worker is unavailable or late.
-- Skipped hidden ceiling geometry and reused unchanged scenery data. Five 1080p scenes matched the full-detail reference pixel for pixel before the HUD was drawn.
+- Skipped hidden ceiling geometry and reused unchanged scenery data.
 - Added the PS3 port credit to the startup screen.
 
 ## 1.12
 
-- Restored full-detail Labyrinth ceilings and pillars at all distances. Removed the extra distance fade and draw limit from 1.11.
-- Skip hidden voxel faces and use nearby walls to reduce shading work. Four 1080p scene comparisons matched the full-detail reference pixel for pixel before the HUD was drawn.
-- Added a 21-view Labyrinth benchmark and a tool to compare screenshots.
+- Restored full-detail ceilings and pillars at all distances in the Labyrinth. Removed the extra distance fade and draw limit from 1.11.
+- Skipped hidden voxel faces and used nearby walls to reduce shading work.
+- Added a benchmark and a tool to compare screenshots.
 - Added color-coded usage bars and sortable columns to the dev tool's Memory tab.
 
 ## 1.11

@@ -28,6 +28,7 @@
 #include "combat_probe.hpp"
 #include "platform/ps3/debug_marker.hpp"
 #include "platform/ps3/game.hpp"
+#include "platform/ps3/gpu/flip.hpp"
 #include "platform/ps3/metrics/engine.hpp"
 #include "platform/ps3/metrics/scene_check.hpp"
 #include "platform/ps3/world_cover.hpp"

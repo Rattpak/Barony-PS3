@@ -17,9 +17,11 @@ constexpr unsigned defaults = 0x40000, scratch = mapping - 0x80000;
 constexpr unsigned offset = defaults + 0x10000;
 #if defined(BARONY_SMALL_FIFO) || defined(BARONY_GPU_CHECK)
 // The isolated GPU test intentionally forces rollovers in short sequences.
-constexpr unsigned bytes = 0x20000;
+constexpr unsigned bytes = 0x20000, vertices = 0;
 #else
-constexpr unsigned bytes = scratch - 0x10000 - offset;
+// Share the GCM mapping with two vertex lanes with a guard at each end.
+constexpr unsigned vertices = 0x180000;
+constexpr unsigned bytes = vertices - 0x10000 - offset;
 #endif
 constexpr unsigned words = bytes / 4, capacity = words - 4;
 constexpr unsigned end = offset + 4 * capacity, frame = 24576;
@@ -58,10 +60,24 @@ constexpr bool validArena(uintptr_t begin, uintptr_t cursor, uintptr_t limit)
     return begin==offset && cursor>=begin && !(cursor&3u) && cursor<limit && limit==end;
 }
 
+// When GET has reached the last quarter of a linear lap, the first
+// half is entirely free. Keep a quarter of the arena between both.
+constexpr unsigned prefixWords=words/2;
+constexpr bool canWrap(unsigned get,unsigned tail,unsigned group) {
+    return group<prefixWords && !(get&3u) &&
+        get>=offset+3*bytes/4 && get<=tail && tail<end;
+}
+constexpr bool consumedJump(unsigned get,unsigned cursor) {
+    return !(get&3u) && get>=offset && get<=cursor &&
+        cursor<offset+4*prefixWords;
+}
+
 template<class Check>
 bool checkOffsets(Check check)
 {
     for (unsigned i=offset; i<offset+bytes; i+=4096)
+        if (!check(i) || !check(i+4092)) return false;
+    if (vertices) for (unsigned i=vertices; i<scratch; i+=4096)
         if (!check(i) || !check(i+4092)) return false;
     return check(end) && check(scratch) && check(mapping-4);
 }

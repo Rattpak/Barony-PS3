@@ -110,6 +110,30 @@ function memory(id, used, total) {
   return valid;
 }
 
+function showSpu(data) {
+  const s=data?.online ? data.stats : null, p=s?.spu;
+  const count=s?.spu_jobs;
+  text("spu",!s ? "SPU jobs —" : count==null || count===4294967295 ?
+    "SPU jobs unavailable" : "SPU jobs "+fmt(count));
+  // Older builds report a count only. Never infer a load from job throughput.
+  visible("spuMeter",!!p);
+  $("spuLoad").value=p?.busy ?? 0;
+  if(!p) return;
+  const percent=n=>n>0 && n<0.01 ? "<0.01%" : fmt(n,n>0 && n<1 ? 2 : 1)+"%";
+  const duration=us=>us>=1000 ? ms(us/1000) : fmt(us,us>0 && us<10 ? 1 : 0)+" µs";
+  text("spuBusy",percent(p.busy));
+  text("spuView","View "+percent(p.visibility));
+  text("spuRoof","Roof "+percent(p.roof));
+  text("spuVoxel","Voxel "+percent(p.voxel ?? 0));
+  text("spuWait","PPU wait "+duration(p.wait_us)+"/frame");
+  text("spuPeak","Peak "+duration(p.peak_us));
+  text("spuMissed","Missed "+fmt(p.missed));
+  $("spuMissed").classList.toggle("warn",p.missed>0);
+  $("spuMeter").title=duration(p.busy*s.ms*10)+" per frame on Barony’s SPU worker, "+
+    fmt(p.jobs)+" timed "+(p.jobs===1 ? "job" : "jobs")+" in this sample. "+
+    "Includes input DMA and excludes sleep and the final completion signal.";
+}
+
 function amount(bytes, signed=false) {
   if(!Number.isFinite(bytes)) return "—";
   const value=Math.abs(bytes), sign=bytes<0 ? "−" : signed && bytes>0 ? "+" : "";
@@ -293,7 +317,7 @@ function show(data) {
   memory("xdr",s.xdr_total-s.xdr_free,s.xdr_total);
   memory("rsx",s.rsx_used,s.rsx_total);
   showPools(data);
-  text("spu",s.spu_jobs==null || s.spu_jobs===4294967295 ? "SPU jobs unavailable" : "SPU jobs "+fmt(s.spu_jobs));
+  showSpu(data);
   for(const key of ["draws","triangles","uploads","waits"])
     text(key,fmt(s[key+"_per_frame"],key==="waits" ? 1 : 0));
   text("wait",ms(s.wait_us_per_frame/1000));
@@ -643,6 +667,7 @@ async function poll() {
     show(snapshot);
   } catch {
     config=null;snapshot=null;
+    showSpu();
     showPools();
     showRelay();
     text("status","Disconnected");$("connection").className="lost";

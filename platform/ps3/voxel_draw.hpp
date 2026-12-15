@@ -5,6 +5,7 @@
 #include "roof_models.hpp"
 #include "voxel_cache.hpp"
 #include "metrics/scene_check.hpp"
+#include "metrics/render_cost.hpp"
 #include "src/engine/voxel_mesh.hpp"
 #if defined(__PPU__) && defined(__ALTIVEC__)
 #include <altivec.h>
@@ -104,34 +105,49 @@ inline gpu::mesh::Result draw(State state,const Program& p,const voxels::View& v
     auto* cached=scenery::lookup(source,state,!p.bright,u[Model]);
     const bool repeat=cached && cached->prepare(source,state,u,mvp);
     if(repeat && cached->hidden) return gpu::mesh::Result::Drawn;
-    const auto matrix=transform(p,!p.bright,mvp,cached);
-    if(repeat) {
-        if(cached->ranges.size) source.visible=&cached->ranges;
-        return gpu::mesh::draw(state,source,matrix,scene);
-    }
-    gpu::mesh::Slices slices;
-    if(!scene_check::reference && faces::select(slices,state,view,source.slot,source.revision,matrix))
-        source.visible=&slices;
-    gpu::mesh::Slices trimmed;
-    if(!scene_check::reference && roof::layer.ready) {
-        if(const auto mask=roof::hiddenBlocks(state,view,source.slot,source.revision,u[Model].v)) {
-            if(!source.visible) {
-                slices.spans[0]={0,source.count};
-                slices.size=1;
-            }
-            roof::trim(trimmed,slices,mask);
-            if(!trimmed.size) {
+    uint64_t mask=0;
+    if(!repeat && !scene_check::reference && roof::layer.ready) {
+        BNY_RENDER_TIMER(Blocks);
+        mask=roof::hiddenBlocks(state,view,source.slot,source.revision,u[Model].v);
+        if(mask) {
+            const unsigned groups=1+(view.count-1)/roof::Blocks::stride;
+            if(mask==(UINT64_MAX>>(64-groups))) {
                 if(cached) cached->hidden=true;
                 return gpu::mesh::Result::Drawn;
             }
-            source.visible=&trimmed;
         }
+    }
+    const auto matrix=transform(p,!p.bright,mvp,cached);
+    if(repeat) {
+        if(cached->ranges.size) source.visible=&cached->ranges;
+        BNY_RENDER_TIMER(MeshDraw);
+        return gpu::mesh::draw(state,source,matrix,scene);
+    }
+    gpu::mesh::Slices slices;
+    BNY_RENDER_TIMER(Faces);
+    if(!scene_check::reference && faces::select(slices,state,view,source.slot,source.revision,matrix))
+        source.visible=&slices;
+    BNY_RENDER_END(Faces);
+    gpu::mesh::Slices trimmed;
+    if(mask) {
+        BNY_RENDER_TIMER(Blocks);
+        if(!source.visible) {
+            slices.spans[0]={0,source.count};
+            slices.size=1;
+        }
+        roof::trim(trimmed,slices,mask);
+        if(!trimmed.size) {
+            if(cached) cached->hidden=true;
+            return gpu::mesh::Result::Drawn;
+        }
+        source.visible=&trimmed;
     }
     if(cached) {
         cached->hidden=false;
         if(source.visible) cached->ranges=*source.visible;
         else cached->ranges.size=0;
     }
+    BNY_RENDER_TIMER(MeshDraw);
     return gpu::mesh::draw(state,source,matrix,scene);
 }
 }

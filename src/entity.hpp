@@ -18,6 +18,7 @@
 #include "monster.hpp"
 #include "interface/consolecommand.hpp"
 #ifdef BARONY_PS3
+#include "platform/ps3/simulation/entity_step.hpp"
 #include "platform/ps3/view_dither.hpp"
 #endif
 #ifdef BARONY_PS3_POOL_STATS
@@ -189,9 +190,15 @@ public:
 	list_t children;   // every entity has a list of child objects
 	Uint32 parent;     // id of the entity's "parent" entity
 
+#ifdef BARONY_PS3
+	barony::simulation::EntityPose lerpPreviousState;
+	TimerExperiments::EntityStates lerpCurrentState;
+	barony::simulation::EntityPose lerpRenderState;
+#else
 	TimerExperiments::EntityStates lerpPreviousState;
 	TimerExperiments::EntityStates lerpCurrentState;
 	TimerExperiments::EntityStates lerpRenderState;
+#endif
 	real_t lerp_ox;
 	real_t lerp_oy;
 	bool bNeedsRenderPositionInit = true;
@@ -850,7 +857,11 @@ public:
 
 	// behavior function pointer
 	void (*behavior)(class Entity* my);
+#ifdef BARONY_PS3
+	barony::simulation::BehaviorMark<> ranbehavior;
+#else
 	bool ranbehavior;
+#endif
 
 	void setObituary(const char* obituary);
 

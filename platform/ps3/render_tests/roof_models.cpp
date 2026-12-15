@@ -199,4 +199,26 @@ void arches() {
     std::printf("PASS roof models: %u independently blocked rays\n",rays);
 }
 }
-int main() { masks(); arches(); }
+static void runs() {
+    uint64_t seed=0x58b8a0a773366311ull;
+    auto next=[&](){ seed^=seed<<13; seed^=seed>>7; seed^=seed<<17; return seed; };
+    constexpr unsigned unit=Blocks::stride*6;
+    for(unsigned k=0;k<20000;++k) {
+        Slices in{},ref{},out{};
+        const uint64_t hidden=k%19 ? next() : (k%2 ? UINT64_MAX : 0);
+        for(unsigned n=0;n<3;++n) {
+            const unsigned start=unit*(n*20)+6*(next()%stride);
+            const unsigned stop=(n==2 ? 64 : (n+1)*20)*unit-6*(next()%stride);
+            in.spans[in.size++]={start,stop-start};
+            for(unsigned pos=start;pos<stop;) {
+                const unsigned j=pos/unit;
+                const unsigned end=std::min(stop,(j+1)*unit);
+                if(!(hidden&(uint64_t(1)<<j))) barony::render::models::faces::append(ref,pos,end);
+                pos=end;
+            }
+        }
+        trim(out,in,hidden);
+        CHECK(ref.size==out.size && !std::memcmp(ref.spans,out.spans,ref.size*sizeof(ref.spans[0])));
+    }
+}
+int main() { masks(); arches(); runs(); }

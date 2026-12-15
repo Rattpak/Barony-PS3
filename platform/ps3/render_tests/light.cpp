@@ -1,5 +1,6 @@
 // Exercise both branches of the game code on deterministic tile maps.
 #include "../light_falloff.hpp"
+#include "../light_layers.hpp"
 #include "../torch_rays.hpp"
 #include <algorithm>
 #include <array>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 using Sint32 = int;
@@ -21,7 +23,7 @@ struct Map {
 } map;
 std::array<std::vector<vec4_t>, MAXPLAYERS + 1> lightmaps;
 struct light_t { vec4_t* tiles; int radius, x, y, index; };
-static vec4_t tile[(2 * MaxRadius + 1) * (2 * MaxRadius + 1)];
+alignas(16) static vec4_t tile[(2 * MaxRadius + 1) * (2 * MaxRadius + 1)];
 static light_t* newLight(int, int, int, int radius) {
     static light_t light{tile, 0, 0, 0, 0};
     std::memset(tile, 0, (2 * radius + 1) * (2 * radius + 1) * sizeof(vec4_t));
@@ -136,7 +138,44 @@ static void benchmark(const std::vector<Source>& lights, int density) {
                 lights.size(), density, before[4], after[4], 100 * (1 - after[4] / before[4]));
 }
 
+static bool checkLayers() {
+    constexpr unsigned count = MAXPLAYERS + 1;
+    struct alignas(16) Row {
+        std::array<vec4_t, 2> cells;
+        vec4_t* data() { return cells.data(); }
+        vec4_t& operator[](unsigned i) { return cells[i]; }
+    };
+    struct alignas(16) Shifted {
+        unsigned offset;
+        std::array<vec4_t, 2> cells;
+        vec4_t* data() { return cells.data(); }
+    };
+    Row rows[count]{};
+    Shifted shifted[count]{};
+    constexpr auto tiny = std::numeric_limits<float>::denorm_min();
+    alignas(16) const vec4_t source{tiny, -tiny, 0.f, -0.f};
+    namespace light = barony::render::light;
+    if (!light::packed<count>(rows, &source) || light::packed<count>(shifted, &source) ||
+        light::packed<count>(rows, shifted[0].data())) return false;
+    for (auto& row : rows) row[1] = {-tiny, tiny + tiny, -0.f, -0.f};
+    light::apply<count, false>(rows, 1, source);
+    const vec4_t added{0.f, tiny, 0.f, -0.f};
+    for (auto& row : rows) if (std::memcmp(&row[1], &added, sizeof(added))) return false;
+    light::apply<count, true>(rows, 1, source);
+    const vec4_t removed{-tiny, tiny + tiny, 0.f, 0.f};
+    const vec4_t zero{};
+    for (auto& row : rows) {
+        if (std::memcmp(&row[1], &removed, sizeof(removed)) ||
+            std::memcmp(&row[0], &zero, sizeof(zero))) return false;
+    }
+    return true;
+}
+
 int main(int argc, char**) {
+    if (!checkLayers()) {
+        std::fprintf(stderr, "FAIL packed light alignment or arithmetic\n");
+        return 4;
+    }
     // Each of the 169 candidate blockers against every origin. Include
     // zero falloff at the outer edge so a missed +0 changes a -0 layer.
     const Source torch{6, 1.f, 0.7f, 0.5f, 0.f, 0.5f, 1};

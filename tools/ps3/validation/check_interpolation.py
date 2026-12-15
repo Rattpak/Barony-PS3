@@ -1,4 +1,4 @@
-"""Compile the real frame interpolator on Linux and compare each state bit for bit."""
+"""Compare all integrated states and all six stored positions in both snapshots."""
 
 from pathlib import Path
 import subprocess
@@ -23,6 +23,7 @@ STUBS = r"""
 #include <random>
 #include <string>
 #include <vector>
+#include "platform/ps3/simulation/entity_step.hpp"
 using Uint32 = uint32_t;
 using Uint64 = uint64_t;
 using real_t = double;
@@ -46,7 +47,12 @@ struct view_t;
 MAP = r"""
 using T = TimerExperiments;
 struct Entity {
+#ifdef REFERENCE
     T::EntityStates lerpCurrentState, lerpPreviousState, lerpRenderState;
+#else
+    T::EntityStates lerpCurrentState;
+    barony::simulation::EntityPose lerpPreviousState, lerpRenderState;
+#endif
     double x, y, lerp_ox, lerp_oy;
     bool bUseRenderInterpolation;
 };
@@ -57,8 +63,13 @@ struct { List* entities; } map{&list};
 
 TRIAL = r"""
 template<typename U> void dump(const U& value) { fwrite(&value, sizeof value, 1, stdout); }
+template<typename U> void dumpPose(const U& pose) {
+    dump(pose.x.position); dump(pose.y.position); dump(pose.z.position);
+    dump(pose.yaw.position); dump(pose.pitch.position); dump(pose.roll.position);
+}
 int main() {
     static_assert(sizeof(T::EntityStates) == 18 * sizeof(double));
+    static_assert(sizeof(barony::simulation::EntityPose) == 6 * sizeof(double));
     std::mt19937 random(709);
     auto populate = [&](T::EntityStates& state) {
         for (auto* axis : {&state.x, &state.y, &state.z, &state.yaw, &state.pitch, &state.roll}) {
@@ -74,25 +85,66 @@ int main() {
         auto& e = entities[i];
         e.x = i; e.y = -i;
         populate(e.lerpCurrentState);
-        populate(e.lerpPreviousState);
+        T::EntityStates previous;
+        populate(previous);
+#ifdef REFERENCE
+        e.lerpPreviousState = previous;
+#else
+        e.lerpPreviousState.capture(previous);
+#endif
         links[i] = {&e, list.first};
         list.first = &links[i];
     }
+    auto compareFrame = [&] {
+        frame();
+        dump(T::timepoint.time_since_epoch().count());
+        dump(T::accumulator.count());
+        dump(T::cameraCurrentState); dump(T::cameraPreviousState); dump(T::cameraRenderState);
+        for (auto& e : entities) {
+            dump(e.lerpCurrentState); dumpPose(e.lerpPreviousState); dumpPose(e.lerpRenderState);
+            dump(e.x); dump(e.y); dump(e.lerp_ox); dump(e.lerp_oy);
+            if (e.bUseRenderInterpolation) { e.x = e.lerp_ox; e.y = e.lerp_oy; }
+        }
+    };
     // Zero, one and several integration steps, varying remainders, clamped frames.
     for (int iteration = 0; iteration < 8; ++iteration) {
         for (int elapsed : {0, 1, 8, 17, 16, 25, 26, 34, 55, 60, 100, 125}) {
             nowMs += elapsed;
             for (auto& e : entities) { e.bUseRenderInterpolation = random() % 4 != 0; }
-            frame();
-            dump(T::timepoint.time_since_epoch().count());
-            dump(T::accumulator.count());
-            dump(T::cameraCurrentState); dump(T::cameraPreviousState); dump(T::cameraRenderState);
-            for (auto& e : entities) {
-                dump(e.lerpCurrentState); dump(e.lerpPreviousState); dump(e.lerpRenderState);
-                dump(e.x); dump(e.y); dump(e.lerp_ox); dump(e.lerp_oy);
-                if (e.bUseRenderInterpolation) { e.x = e.lerp_ox; e.y = e.lerp_oy; }
-            }
+            compareFrame();
         }
+    }
+    // Cover every fractional step of the clock, including alpha=0. Test
+    // equal angles, adjacent doubles, wrap boundaries and both signs of zero.
+    const double angles[] = {
+        0., -0., std::nextafter(0., 1.), std::nextafter(0., -1.),
+        PI / 2., std::nextafter(PI, 0.), PI, std::nextafter(PI, 4.),
+        std::nextafter(2 * PI, 0.), 2 * PI, std::nextafter(2 * PI, 7.),
+        -PI, -2 * PI, 4 * PI, -PI / 2., 1.25
+    };
+    const auto steps = std::chrono::duration_cast<T::duration>(T::dt).count();
+    if (steps != 50) { std::abort(); }
+    for (int remainder = 0; remainder < steps; ++remainder) {
+        T::accumulator = T::duration{remainder};
+        for (int i = 0; i < 73; ++i) {
+            auto& e = entities[i];
+            e.bUseRenderInterpolation = true;
+            auto& current = e.lerpCurrentState;
+            auto& previous = e.lerpPreviousState;
+            const double angle = angles[i % (sizeof angles / sizeof *angles)];
+            current.yaw = {0., 0., angle};
+            previous.yaw.position = angle;
+            current.pitch = {0., -0., angle};
+            previous.pitch.position = std::nextafter(angle, i & 16 ? -20. : 20.);
+            current.roll = {0., i & 4 ? -0. : 0., i & 2 ? -0. : 0.};
+            previous.roll.position = i & 1 ? -0. : 0.;
+        }
+        compareFrame(); // No integration, preserves all four zero pairings.
+        for (auto& e : entities) {
+            if (std::signbit(e.lerpRenderState.roll.position)) { std::abort(); }
+        }
+        nowMs += 17;
+        compareFrame(); // Integrate stationary axes and recheck both snapshots.
     }
 }
 """
@@ -119,13 +171,14 @@ def main():
         Path(tmp, "probe.cpp").write_text(probe)
         def run(*flags):
             subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-ffp-contract=off",
+                            "-I", str(SRC.parent),
                             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                             "-no-pie", *flags, "probe.cpp", "-o", "probe"], cwd=tmp, check=True)
             return subprocess.check_output(["./probe"], cwd=tmp)
         expected = run("-DREFERENCE")
         if not expected or expected != run():
             raise AssertionError("Interpolation or draw positions differ")
-        print("Matched all 96 frames, 73 entities and 4 cameras bit for bit")
+        print("Matched 96 mixed frames and 100 stationary frames, 73 entities and 4 cameras bit for bit")
 
 
 if __name__ == "__main__":

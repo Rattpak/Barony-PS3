@@ -51,6 +51,43 @@ class Protocol(unittest.TestCase):
             self.assertIsNone(parse(raw))
         self.assertNotIn("spu_jobs", parse(packet(spu_jobs=None)))
 
+    def test_spu_window(self):
+        raw = dict(us=500000, frames=25, view=5000, roof=250, wait=15, peak=410, jobs=28, missed=1)
+        msg = parse(packet(spu=raw))
+        self.assertEqual(msg["spu"], dict(busy=1.05, visibility=1, roof=.05, voxel=0, wait_us=.6,
+                                          peak_us=410, jobs=28, missed=1))
+        self.assertIn("pools", msg)
+        idle = dict(raw, view=0, roof=0, wait=0, peak=0, jobs=0, missed=0)
+        self.assertEqual(parse(packet(spu=idle))["spu"]["busy"], 0)
+        for change in (dict(us=0), dict(frames=False), dict(wait=-1), dict(peak=9999),
+                       dict(view=500000), dict(jobs=0), dict(missed=None), dict(wait=500001)):
+            self.assertNotIn("spu", parse(packet(spu=dict(raw, **change))))
+        b = self.bridge
+        b.receive(packet(1, spu=idle), PS3)
+        b.receive(packet(9, spu=raw), PS3)
+        b.receive(packet(8, spu=idle), PS3)
+        self.assertEqual(b.stats["spu"], msg["spu"])
+        legacy = json.loads(packet(1, session="0000000000000002", spu_jobs=17))
+        del legacy["spu"]
+        b.receive(json.dumps(legacy).encode(), PS3)
+        self.assertNotIn("spu", b.stats)
+        self.assertEqual(b.stats["spu_jobs"], 17)
+
+    def test_voxel_timing(self):
+        raw = dict(us=500000, frames=25, view=1250, roof=250, voxel=5000, wait=5,
+                   peak=1800, jobs=56, missed=0)
+        msg = parse(packet(spu=raw))
+        self.assertEqual(msg["spu"], dict(busy=1.3, visibility=.25, roof=.05, voxel=1,
+                                          wait_us=.2, peak_us=1800, jobs=56, missed=0))
+        self.assertIn("pools", msg)
+        tiny = dict(raw, view=0, roof=0, voxel=1, peak=1, jobs=1)
+        self.assertEqual(parse(packet(spu=tiny))["spu"]["voxel"], .0002)
+        self.assertEqual(parse(packet(spu=dict(raw, voxel=498500)))["spu"]["busy"], 100)
+        for value in (None, False, -1, 1.25, "5000", 498501):
+            self.assertNotIn("spu", parse(packet(spu=dict(raw, voxel=value))))
+        self.assertNotIn("spu", parse(packet(spu=dict(tiny, jobs=0))))
+        self.assertNotIn("spu", parse(packet(spu=dict(tiny, peak=2))))
+
     def test_peer_order_and_derivatives(self):
         b = self.bridge
         for peer in (("127.0.0.1", PS3[1]), (PS3[0], 1), PC):

@@ -24,6 +24,7 @@
 #include "../colors.hpp"
 #include "consolecommand.hpp"
 #ifdef BARONY_PS3
+#include <cstring>
 #include "platform/ps3/metrics/hud.hpp"
 #endif
 
@@ -140,8 +141,17 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 	// uploaded, so changing the camera or moving a marker costs no upload.
 	auto& minimapSurface = minimapSurfaces[player];
 	if (mapGCD <= 0 || mapGCD > MINIMAP_MAX_DIMENSION) return;
+	// One bounded snapshot for the most recently drawn player. Compare
+	// source bytes before expanding unchanged rows into RGBA again.
+	constexpr int cacheSide = 128;
+	static struct {
+		int player, side;
+		Uint8 bg, fg;
+		Sint8 tiles[cacheSide][cacheSide];
+	} previous{};
 	bool changed = !minimapSurface || minimapSurface->w != mapGCD;
 	if (changed) {
+		previous.side = 0;
 		if (minimapSurface) SDL_FreeSurface(minimapSurface);
 		minimapSurface = SDL_CreateRGBSurface(0, mapGCD, mapGCD, 32,
 			0xff000000, 0x00ff0000, 0x0000ff00, 0x000000ff);
@@ -165,6 +175,9 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 
 	std::vector<Entity*> entityPointsOfInterest;
 	std::unordered_set<int> customWalls;
+#ifdef BARONY_PS3
+	entityPointsOfInterest.reserve(64);
+#endif
 #ifdef BARONY_HUD_TRACE
 	auto& trace = barony::metrics::hud;
 	if (trace.sampling) trace.mapStart = barony::metrics::engine::Clock::now();
@@ -185,7 +198,7 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 			__builtin_prefetch(&next->sprite);
 			__builtin_prefetch(&next->behavior);
 			__builtin_prefetch(&next->flags[SPRITE]);
-			__builtin_prefetch(&next->skill[28]);
+			__builtin_prefetch(&next->skill[59]); // entityShowOnMap
 			ahead = ahead->next;
 		}
 #endif
@@ -214,14 +227,12 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 		}
 		else
 		{
-			if ( entity->skill[28] > 0 ) // mechanism
+			// Only these two behaviors need the mechanism slot. Custom
+			// portals were handled above, before the mechanism filter.
+			if ( (entity->behavior == &actTextSource || entity->behavior == &actFloorDecoration)
+				&& entity->skill[28] > 0 )
 			{
-				if ( entity->behavior == &actCustomPortal
-					|| entity->behavior == &actTextSource
-					|| entity->behavior == &actFloorDecoration )
-				{
-					continue;
-				}
+				continue;
 			}
 			if ( entity->behavior == &actMonster )
 			{
@@ -288,18 +299,33 @@ void drawMinimap(const int player, SDL_Rect rect, bool drawingSharedMap)
 #ifdef BARONY_PS3
 	// Most frames only need a palette lookup. Keep the reveal callbacks
 	// and highlight expiry in their original order when a reveal is active.
+	const int lastSide = previous.side;
+	previous.side = 0;
 	if (minimapHighlights.empty() && map.width == map.height) {
 		const Uint8 bg = 255 * ((100 - minimapTransparencyBackground) / 100.f);
 		const Uint8 fg = 255 * ((100 - minimapTransparencyForeground) / 100.f);
+		const bool cache = mapGCD <= cacheSide && customWalls.empty();
+		const bool reuse = cache && lastSide == mapGCD && previous.player == player
+			&& previous.bg == bg && previous.fg == fg;
 		const Uint32 colors[] = {makeColor(0, 64, 64, bg), makeColor(0, 128, 128, fg),
 			makeColor(0, 255, 255, fg), makeColor(64, 64, 64, fg), makeColor(128, 128, 128, fg)};
 		for (int y = 0; y < mapGCD; ++y) {
+			if (cache) {
+				if (reuse && !std::memcmp(previous.tiles[y], minimap[y], mapGCD)) continue;
+				std::memcpy(previous.tiles[y], minimap[y], mapGCD);
+			}
 			for (int x = 0; x < mapGCD; ++x) {
 				unsigned index = minimap[y][x];
 				if ((index == 1 || index == 3) && !customWalls.empty() && customWalls.count(x + y * 10000))
 					++index;
 				setTile(x, y, index < 5 ? colors[index] : 0);
 			}
+		}
+		if (cache) {
+			previous.player = player;
+			previous.side = mapGCD;
+			previous.bg = bg;
+			previous.fg = fg;
 		}
 	} else
 #endif

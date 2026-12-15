@@ -57,12 +57,18 @@ add_custom_command(OUTPUT "${joystick}"
 set_source_files_properties("${joystick}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 # sysSpuImageImport needs the ELF bytes themselves. ppu-embedspu exports a
 # Linux SPE program handle instead, so wrap the stripped image as read-only data.
+option(BARONY_PS3_DEVTOOL "Enable the optional direct-link monitor and game commands" OFF)
+set(spu_flags)
+if(BARONY_PS3_DEVTOOL)
+    list(APPEND spu_flags -DBARONY_PS3_DEVTOOL)
+endif()
 set(spu_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(spu_object "${spu_dir}/barony_spu.o")
 add_custom_command(OUTPUT "${spu_object}"
     WORKING_DIRECTORY "${spu_dir}"
     # Kernels interpret the same aligned DMA byte arrays as typed packets.
     COMMAND "${sdk}/spu/bin/spu-gcc" -std=gnu11 -O3 -g -Wall -Wno-main -fno-strict-aliasing
+        ${spu_flags}
         -ffunction-sections -fdata-sections "-I${sdk}/spu/include" "-I${root}"
         -MMD -MF barony_spu.d -MT "${spu_object}" "${platform}/spu/worker.c"
         "-L${sdk}/spu/lib" -lsputhread -Wl,--gc-sections,-Map,barony_spu.map -o barony_spu.elf
@@ -90,13 +96,13 @@ add_executable(barony_ppu ${GAME_SOURCES}
     "${platform}/audio/mixer.cpp"
     "${platform}/programs.cpp" "${platform}/resources.cpp"
     "${platform}/draw_backend.cpp" "${platform}/picking/selection.cpp")
-option(BARONY_PS3_DEVTOOL "Enable the optional direct-link monitor and game commands" OFF)
 if(BARONY_PS3_DEVTOOL)
     target_sources(barony_ppu PRIVATE "${platform}/dev/bridge.cpp" "${platform}/dev/game_adapter.cpp")
     # All translation units that use Entity and Stat must see the same layout.
     target_compile_definitions(barony_ppu PRIVATE BARONY_PS3_POOL_STATS)
     target_compile_definitions(barony_gpu PRIVATE BARONY_PS3_DEVTOOL)
-    set_property(SOURCE "${platform}/dev/bridge.cpp" APPEND PROPERTY COMPILE_DEFINITIONS BARONY_PS3_DEVTOOL)
+    set_property(SOURCE "${platform}/dev/bridge.cpp" "${platform}/spu/dispatch.cpp"
+        APPEND PROPERTY COMPILE_DEFINITIONS BARONY_PS3_DEVTOOL)
     set_property(SOURCE "${platform}/game.cpp" "${root}/src/game.cpp"
         "${root}/src/init.cpp" "${root}/src/main.cpp" APPEND PROPERTY COMPILE_DEFINITIONS BARONY_PS3_DEVTOOL)
 endif()

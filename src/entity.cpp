@@ -51,6 +51,15 @@ void Entity::setUID(Uint32 new_uid)
 	if ( !mynode ) { return; }
 	if ( mynode->list == map.entities )
 	{
+#ifdef BARONY_PS3
+		// A wall torch reasserts -3 after spawning its flame. Replace the
+		// binding even if another particle currently owns that key.
+		if ( uid == new_uid )
+		{
+			map.entities_map.insert_or_assign(new_uid, mynode);
+			return;
+		}
+#endif
 		map.entities_map.erase(uid);
 		map.entities_map.insert({ new_uid, mynode });
 	}

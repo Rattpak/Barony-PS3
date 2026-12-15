@@ -5,7 +5,8 @@
 #include <sys/systime.h>
 #include <cstdint>
 namespace barony::metrics::render_cost {
-enum Phase { Entities, Voxel, Sprite, Matrix, Light, Submit, Cull, World, Upload, Count };
+enum Phase { Entities, Voxel, Sprite, Matrix, Light, Submit, Cull, World, Upload,
+             Faces, Blocks, MeshDraw, Count };
 struct Sample {
     uint64_t ticks[Count]{};
     unsigned calls[Count]{};

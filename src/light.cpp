@@ -14,6 +14,7 @@
 #include "draw.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/light_falloff.hpp"
+#include "platform/ps3/light_layers.hpp"
 #include "platform/ps3/torch_rays.hpp"
 #endif
 
@@ -31,6 +32,7 @@ light_t* lightSphereShadow(int index, Sint32 x, Sint32 y, Sint32 radius, float r
 	light_t* light = newLight(index, x, y, radius);
 #ifdef BARONY_PS3
     barony::render::LightFalloff attenuation(radius, exp);
+    const bool packed = !index && barony::render::light::packed<MAXPLAYERS + 1>(lightmaps, light->tiles);
     const bool centerInMap = x >= 0 && y >= 0 && x < map.width && y < map.height;
     namespace torch = barony::render::torch;
     const bool useRays = radius == torch::Radius && x >= torch::Inner && y >= torch::Inner
@@ -167,6 +169,12 @@ light_t* lightSphereShadow(int index, Sint32 x, Sint32 y, Sint32 radius, float r
                     s.z += b - b * falloff;
                     s.w += a - a * falloff;
                     const auto doff = v + u * map.height;
+#ifdef BARONY_PS3
+                    if (packed) {
+                        barony::render::light::apply<MAXPLAYERS + 1, false>(lightmaps, doff, s);
+                        continue;
+                    }
+#endif
                     if (index) {
                         auto& d = lightmaps[index][doff];
                         d.x += s.x;

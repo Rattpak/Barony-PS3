@@ -32,7 +32,7 @@ int main() {
     CHECK(identityColor(s,m));
     CHECK(selectPath(false,true,s,m)==Path::Standard);
     CHECK(selectPath(true,false,s,m)==Path::Identity);
-    CHECK(selectPath(true,true,s,m)==Path::Direct);
+    CHECK(selectPath(true,true,s,m)==Path::Modulate);
     for (unsigned row=4;row<7;++row) for(unsigned col=0;col<4;++col) {
         auto remapped=m;
         remapped.rows[row][col]+=.5f;

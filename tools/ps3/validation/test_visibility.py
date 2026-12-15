@@ -64,7 +64,7 @@ namespace stock {
 }
 #define BARONY_PS3
 namespace ppu {
-#include "platform/ps3/spu/dispatch.hpp"
+#include "platform/ps3/voxel_batch.hpp"
 // Replace the hardware mailbox and DMA only. Run the production snapshot,
 // worker kernels, tie checks and fallback, including a delayed mask signal.
 namespace barony::spu {
@@ -76,6 +76,7 @@ unsigned rawJobs, largeJobs, consumed;
 bool ready() { return !pending && mode!=Unavailable; }
 void* input() { return src; }
 const void* output() { return dst; }
+bool done() { return pending; }
 bool maskReady() { return pending && publish; }
 bool finish(unsigned) {
     assert(pending);
@@ -126,8 +127,17 @@ void checkWorker(view_t& cam,const bool* expected,ppu::barony::spu::Mode mode) {
     const unsigned cells=map.width*map.height;
     const unsigned chunks=((map.width+3)/4)*((map.height+3)/4);
     spu::mode=mode;
+    // An unfinished ceiling prediction must retire before the next
+    // camera can reuse the shared worker input and output buffers.
+    auto& voxels=ppu::barony::render::roof::voxelBatch;
+    if(mode==spu::Normal && cells<=VIEW_CELLS) {
+        assert(!spu::pending && !voxels.pending);
+        voxels.submitted=1;
+        voxels.pending=spu::pending=true;
+    }
     std::fill_n(cam.vismap,cells,false);
     spu::beginVisibility(map,cam);
+    assert(!voxels.pending);
     const bool sent=cells<=VIEW_CELLS && mode!=spu::Unavailable && mode!=spu::Rejected;
     assert(spu::pending==sent && !spu::tileMask(map,cam));
     assert(!spu::takeChunkMask(map,cam,chunks));
