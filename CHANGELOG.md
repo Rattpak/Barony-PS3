@@ -1,5 +1,18 @@
 # PS3 changelog
 
+## 1.13
+
+- Moved world chunk visibility and Labyrinth ceiling occlusion checks to the SPU. The PPU handles late or unavailable results.
+- Reused projected geometry when only the lighting changes. Torches now reuse shadow ray paths and adjacent chunks share light samples.
+- Reduced per-frame work for stationary entities and repeated voxel models.
+- The 21-view Labyrinth run at 1080p averaged 58.35 FPS, up from 56.96. All five scene comparisons matched the full-detail reference pixel for pixel. Moving through East Hall still drops below 60 FPS.
+
+## 1.12.3
+
+- Bundled the manifest in the game package. You can now [copy the game files directly from Steam](docs/PLAY.md#copy-the-game-files-from-steam) without a PC setup tool.
+- Kept support for existing HDD and USB data folders.
+- Added the Barony icon, background and main menu music to the player package's XMB preview.
+
 ## 1.12.2
 
 - The LAN lobby now shows the PS3's local address and UDP port. Direct Connect accepts an IPv4 address and port.
@@ -42,7 +55,6 @@
 - Prepared the skills panel and its text before the opening animation.
 - Reduced pathfinding and visibility checks in crowds. Reused speech bubbles and skipped redundant health bar updates.
 - Buffered active sounds before opening new effects, added more channels for nearby sounds and limited loud stereo peaks.
-
 - Added a [Network tab](tools/ps3/devtool/README.md#join-a-friends-pc-game-over-zerotier) to the PC dev tool. It can relay a PS3 Direct Connect session to a PC hosting a LAN game over ZeroTier.
 
 ## 1.07

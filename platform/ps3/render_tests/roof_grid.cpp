@@ -1,5 +1,7 @@
 // g++ -std=c++17 -O2 -Wall -Wextra -Werror platform/ps3/render_tests/roof_grid.cpp
 #include "../roof_grid.hpp"
+#include "../spu/roof.h"
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -100,7 +102,13 @@ void randomized() {
             g.cells[x][z]=rng() & 0x0f2f;
         const float ex=rng()%w+(n%3 ? float(unit(rng)) : 0.f);
         const float ez=rng()%h+(n%5 ? float(unit(rng)) : 0.f);
+        RoofCells in,out;
+        std::memcpy(in.row,g.cells,sizeof in.row);
+        const auto job=roof_job(w,h,ex,ez);
+        roof_solve(&job,&in,&out);
         g.solve(w,h,ex,ez);
+        for(unsigned x=0;x<w;++x)
+            CHECK(!std::memcmp(g.cells[x],out.row[x],h*sizeof(uint16_t)));
         for(unsigned x=0;x<w;++x) for(unsigned z=0;z<h;++z) if(g.blocked(x,z)) {
             for(unsigned i=0;i<6;++i) {
                 CHECK(hit(g,{ex,ez,unit(rng)},{x+unit(rng),z+unit(rng),1+unit(rng)}));

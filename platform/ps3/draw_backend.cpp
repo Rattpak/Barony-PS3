@@ -5,6 +5,7 @@
 #include "src/engine/voxel_mesh.hpp"
 #include "world_corners.hpp"
 #include "world_cover.hpp"
+#include "metrics/render_cost.hpp"
 #ifdef BARONY_PS3_DEBUG_PROFILE
 #include "game.hpp"
 #include "gpu/commands.hpp"
@@ -73,7 +74,7 @@ Vec value(const Values& a){return {a[0],a[1],a[2],a[3]};}
 
 // Adjacent chunks and the depth pass share tile corners. Only exact
 // X/Y/Z references are safe to reuse across draws, and only while every
-// bit of both matrices is unchanged. Lighting and UVs stay draw-local.
+// bit of both matrices is unchanged. UVs stay draw-local.
 struct WorldClips {
     static constexpr unsigned slots=512;
     Values view,proj;
@@ -263,27 +264,50 @@ Vec lighting(const Texture* t,const Vec& world,const Values& dims){
     return v;
 }
 
-// A 4x4 chunk uses at most 25 X/Z corners. Its floors, walls and
-// ceilings share lighting, but not necessarily position or vertex RGB.
-// Never retain samples across draws: every lightmap and uniform is live.
+// Floors, walls and ceilings in adjacent chunks share X/Z lighting.
+// Keep only the interpolated scale, before vertex RGB, Add and fog.
+// Match both uniforms bit for bit and discard samples on texture edits.
 struct GridLighting {
+    static constexpr unsigned slots=512;
     const Texture* light;
     const Values* u;
-    uint16_t key[32]{};
-    Vec samples[32];
+    inline static Vec factor{},bias{};
+    inline static uint16_t key[slots]{};
+    inline static Vec samples[slots]{};
     GridLighting(const Texture* t,const Values* uniforms):light(t),u(uniforms) {
-        if(!light || light->light.empty() || light->w!=u[MapDims][0] || light->h!=u[MapDims][1])
+        if(!light || light->light.empty() || light->w!=u[MapDims][0] || light->h!=u[MapDims][1]) {
             light=nullptr;
+            return;
+        }
+        if(corners::sampledLightmap!=light->light.data() ||
+           std::memcmp(factor.data(),u[Factor].v,sizeof factor) ||
+           std::memcmp(bias.data(),u[Light].v,sizeof bias)) {
+            corners::sampledLightmap=light->light.data();
+            factor=value(u[Factor]);
+            bias=value(u[Light]);
+            std::memset(key,0,sizeof key);
+        }
     }
     const Vec* sample(unsigned ref) {
         if(!light || !(ref&corners::grid)) return nullptr;
         ref&=~corners::grid; // lightmap samples are independent of height
         const unsigned x=ref&(corners::gridSide-1);
         const unsigned z=(ref>>corners::gridBits)&(corners::gridSide-1);
-        if(x>=unsigned(light->w) || z>=unsigned(light->h)) return nullptr;
-        const unsigned slot=(x+5*z)&31;
+        const unsigned slot=(x+17*z)&(slots-1);
         auto& color=samples[slot];
-        if(key[slot]!=ref) {
+        const auto tag=uint16_t(ref+1); // zero is empty, including at (0,0)
+        if(key[slot]!=tag) {
+#ifdef BARONY_TEST_WORLD_CHUNKS
+            ++corners::lightMisses;
+#endif
+            if(!x || !z || x>=unsigned(light->w) || z>=unsigned(light->h)) {
+                // Preserve the original clamp and interpolation at map edges.
+                // Cache that result across heights, just like the interior.
+                const auto v=lighting(light,{32.f*x,0,32.f*z,1},u[MapDims]);
+                for(unsigned i=0;i<4;++i) color[i]=factor[i]*(v[i]+bias[i]);
+                key[slot]=tag;
+                return &color;
+            }
             // Interior grid points always land halfway between four
             // texels. Keep the original FP32 interpolation order and
             // preserve values brighter than the RGBA8 model lightmap.
@@ -291,14 +315,85 @@ struct GridLighting {
             const auto* bottom=top+light->w*4;
             for(unsigned i=0;i<4;++i) {
                 const float value=.5f*(.5f*top[i]+.5f*top[i+4])+.5f*(.5f*bottom[i]+.5f*bottom[i+4]);
-                color[i]=u[Factor][i]*(value+u[Light][i]);
+                color[i]=factor[i]*(value+bias[i]);
             }
-            key[slot]=uint16_t(ref);
+            key[slot]=tag;
         }
         return &color;
     }
 };
 
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
+struct QuadStats { unsigned tries,retained,same,used; } quadStats{};
+#endif
+// A 4x4 world chunk samples at most 6x6 RGBA texels. If the view and
+// those exact float bits have not changed, submit the same packed quads
+// with today's GPU state. Global lightmap uploads can change every tick.
+// Keep the cache bounded and write misses straight into their final slot.
+struct alignas(128) QuadBatch {
+    uint64_t owner,pos,uv,rgb;
+    unsigned count,epoch;
+    int width,height;
+    Values view,proj;
+    Vec factor,bias,add;
+    float texels[6*6*4];
+    alignas(128) gpu::Vertex vertices[corners::batch/6*4];
+
+    bool reuse(const Source& s,const Values* u,const Texture& t,unsigned n,
+               gpu::Vertex*& destination,bool& relight) {
+        unsigned x,z,dx,dz;
+        if(!s.plan->lightBounds(t.w,t.h,x,z,dx,dz)) return false;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
+        ++quadStats.retained;
+#endif
+        const auto* row=t.light.data()+4*(z*t.w+x);
+        const unsigned step=dx*4;
+        const unsigned bytes=step*sizeof(float);
+        const bool sameView=!std::memcmp(&view,&u[View],sizeof view) &&
+                            !std::memcmp(&proj,&u[Proj],sizeof proj);
+        if(!sameView) {
+            // Avoid writing a new snapshot on every frame of a pan.
+            view=u[View]; proj=u[Proj];
+            count=0;
+            return false;
+        }
+        destination=vertices;
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
+        ++quadStats.same;
+#endif
+        relight=count==n && epoch==corners::contextEpoch &&
+                pos==s.pos.version && uv==s.uv.version && rgb==s.rgb.version;
+        if(relight && width==t.w && height==t.h &&
+           !std::memcmp(factor.data(),u[Factor].v,sizeof factor) &&
+           !std::memcmp(bias.data(),u[Light].v,sizeof bias) &&
+           !std::memcmp(add.data(),u[Add].v,sizeof add)) {
+            unsigned i=0;
+            while(i<dz && !std::memcmp(texels+step*i,row+4*t.w*i,bytes)) ++i;
+            if(i==dz) return true;
+        }
+        count=n; epoch=corners::contextEpoch;
+        pos=s.pos.version; uv=s.uv.version; rgb=s.rgb.version;
+        width=t.w; height=t.h;
+        factor=value(u[Factor]); bias=value(u[Light]); add=value(u[Add]);
+        for(unsigned i=0;i<dz;++i) std::memcpy(texels+step*i,row+4*t.w*i,bytes);
+        return false;
+    }
+};
+static_assert(sizeof(QuadBatch)*64<=704*1024);
+// White and tinted draws share the same vertex pool. The color buffer
+// revision is part of the key.
+QuadBatch quadCache[64]{};
+QuadBatch& batchFor(const Source& s) {
+    // GL names also include three buffers per chunk. Assign a slot on
+    // demand so nearby VAOs with a common stride don't evict each other.
+    static unsigned next=0;
+    auto& slot=s.plan->quadSlot;
+    if(quadCache[slot].owner!=s.pos.version) {
+        slot=next++%64;
+        quadCache[slot].owner=s.pos.version;
+    }
+    return quadCache[slot];
+}
 unsigned ditherLevel(const Program& p) {
     if(!p.dithered) return 10;
     float amount=p.u[Dither][0];
@@ -510,6 +605,53 @@ struct Batch {
     // Add, including its signed-zero behavior, in convert() order.
     template<bool white,bool quads=false>
     void plainWorld(const uint16_t* refs,unsigned end,GridLighting& grid) {
+        auto* output=vertices;
+        if constexpr(quads) {
+            if(end>=48 && end<=corners::batch) {
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
+                ++quadStats.tries;
+#endif
+                bool relight=false;
+                if(batchFor(source).reuse(source,u,*grid.light,end,output,relight)) {
+                    BNY_RENDER_TIMER(Upload);
+#if defined(BARONY_PS3_DEBUG_PROFILE) && defined(__PPU__) && !defined(NDEBUG)
+                    ++quadStats.used;
+#endif
+#ifdef BARONY_TEST_WORLD_CHUNKS
+                    ++corners::reusedChunks;
+#endif
+                    ok=gpu::drawQuads(state,output,end/6*4,scene);
+                    return;
+                }
+                if(relight) {
+                    // Same projected vertices, new lighting. lightBounds
+                    // verified every non-duplicate has a grid coordinate.
+                    // Retain all clip and UV bytes, including signed zeros.
+                    const unsigned n=end/6*4;
+                    for(unsigned j=0;j<n;++j) {
+                        const unsigned prior=refs[j];
+                        if(prior<j) {
+                            std::memcpy(&output[j].r,&output[prior].r,sizeof(Vec));
+                        } else {
+                            Vec rgb={1,1,1,1};
+                            if constexpr(!white) {
+                                const unsigned i=j+2*((j+1)/4);
+                                std::memcpy(rgb.data(),source.rgb.bytes+i*12,12);
+                            }
+                            const auto& scale=*grid.sample(prior);
+                            for(unsigned k=0;k<4;++k) {
+                                rgb[k]*=scale[k];
+                                rgb[k]+=u[Add][k];
+                            }
+                            std::memcpy(&output[j].r,rgb.data(),sizeof rgb);
+                        }
+                    }
+                    BNY_RENDER_TIMER(Upload);
+                    ok=gpu::drawQuads(state,output,n,scene);
+                    return;
+                }
+            }
+        }
         worldClips.begin(u);
         constexpr unsigned batch=quads ? corners::batch/6*4 : corners::batch;
         if constexpr(quads) end=end/6*4;
@@ -517,12 +659,19 @@ struct Batch {
             const unsigned n=std::min(end-base,batch);
             for(unsigned j=0;j<n;++j) {
                 const unsigned r=base+j,prior=refs[r];
-                // ABC, ACD becomes ABCD. The indexed RSX draw reconstructs
-                // both source triangles in their original order.
-                const unsigned i=quads ? (r/4)*6+((r&3)==3 ? 5 : r&3) : r;
-                auto& v=vertices[j];
+                // ABC, ACD becomes ABCD. Skip two inputs before each D,
+                // mapping 0,1,2,3 to 0,1,2,5 without a per-vertex branch.
+                const unsigned i=quads ? r+2*((r+1)/4) : r;
+                auto& v=output[j];
+                auto* dst=reinterpret_cast<unsigned char*>(&v);
+                constexpr unsigned uvOffset=offsetof(gpu::Vertex,u);
+                constexpr unsigned rgbOffset=offsetof(gpu::Vertex,r);
                 if(prior<j) {
-                    v=vertices[prior];
+                    // Only position and color are shared. Copy each pair
+                    // of floats together and write each UV exactly once.
+                    const auto* src=reinterpret_cast<const unsigned char*>(&output[prior]);
+                    std::memcpy(dst,src,uvOffset);
+                    std::memcpy(dst+rgbOffset,src+rgbOffset,sizeof v-rgbOffset);
 #if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(__PPU__)
                     ++corners::hits;
 #endif
@@ -543,15 +692,16 @@ struct Batch {
                     v=convert<true>(i);
                     continue;
                 }
-                float uv[2];
-                std::memcpy(uv,source.uv.bytes+i*sizeof(uv),sizeof(uv));
-                v.u=uv[0]; v.v=uv[1];
+                constexpr unsigned uvSize=2*sizeof(float);
+                static_assert(rgbOffset-uvOffset==uvSize);
+                std::memcpy(dst+uvOffset,source.uv.bytes+i*uvSize,uvSize);
             }
             if constexpr(quads) {
+                BNY_RENDER_TIMER(Upload);
 #if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(__PPU__)
                 corners::hits+=n/2;
 #endif
-                ok=gpu::drawQuads(state,vertices,n,scene);
+                ok=gpu::drawQuads(state,output,n,scene);
             } else {
                 count=n;
                 flush();
@@ -602,6 +752,7 @@ struct Batch {
         }
     }
     void world(unsigned first,unsigned end) {
+        BNY_RENDER_TIMER(World);
         if(corners::indexed && !first && !(end%3) && source.plan) {
             if(auto* refs=source.plan->get(end,source.pos.bytes,source.pos.version,
                                           source.rgb.bytes,source.rgb.version)) {
@@ -812,6 +963,29 @@ void profileFrame(unsigned tick,bool menu) {
     }
     previous=cache;
     oldQueue=queue;
+#if defined(__PPU__) && !defined(NDEBUG)
+    {
+        using namespace barony::metrics::render_cost;
+        if(sample.active && sample.calls[Entities]) {
+            char line[256];
+            std::snprintf(line,sizeof line,
+                "BNY_RENDER f=%u entities=%u vox=%u,%u sprites=%u,%u matrix=%u light=%u "
+                "submit=%u cull=%u world=%u quads=%u,%u\n",frame,sample.us(Entities),
+                sample.calls[Voxel],sample.us(Voxel),sample.calls[Sprite],sample.us(Sprite),
+                sample.us(Matrix),sample.us(metrics::render_cost::Light),sample.us(Submit),sample.us(Cull),
+                sample.us(World),sample.calls[Upload],sample.us(Upload));
+            platform::log(line);
+            if(quadStats.tries) {
+                std::snprintf(line,sizeof line,"BNY_QUADS f=%u tested=%u bounded=%u fixed=%u reused=%u\n",
+                    frame,quadStats.tries,quadStats.retained,quadStats.same,quadStats.used);
+                platform::log(line);
+            }
+        }
+        quadStats={};
+        sample={};
+        sample.active=!menu && frame%30==29 && lines<512;
+    }
+#endif
     cost={};
 }
 #endif
@@ -820,9 +994,9 @@ void profileFrame(unsigned tick,bool menu) {
 // triangle order, sampler and hardware viewport (including split screen).
 bool imageQuad(Rect src, Rect dst, int tw, int th, int w, int h) {
     if(pick || !tw || !th || !w || !h) return false;
-    const auto shader=ctx.programs.find(ctx.program);
-    if(shader==ctx.programs.end() || shader->second.kind!=Pipeline::Image) return false;
-    const auto& u=shader->second.u;
+    const auto* shader=ctx.bound;
+    if(!shader || shader->kind!=Pipeline::Image) return false;
+    const auto& u=shader->u;
     if(u[Tex][0]!=0) return false;
     Texture* t=findTexture(ctx.units[0]);
     if(!t || !t->w || t->depth) return false;
@@ -854,12 +1028,12 @@ bool imageQuad(Rect src, Rect dst, int tw, int th, int w, int h) {
 void submit(GLenum mode, GLint first, GLsizei count) {
     if(first<0||count<0){fail(GL_INVALID_VALUE);return;}
     if(!count) return;
-    auto shader=ctx.programs.find(ctx.program);
-    if(shader==ctx.programs.end()){fail(GL_INVALID_OPERATION);return;}
+    auto* shader=ctx.bound;
+    if(!shader){fail(GL_INVALID_OPERATION);return;}
 #ifdef BARONY_PS3_DEBUG_PROFILE
-    DrawCost profile(shader->second.kind,count);
+    DrawCost profile(shader->kind,count);
 #endif
-    Batch b(shader->second);
+    Batch b(*shader);
     const unsigned end=unsigned(first)+count;
     if(!b.setup(end)){fail(GL_INVALID_OPERATION);return;}
     switch(mode){
@@ -870,6 +1044,8 @@ void submit(GLenum mode, GLint first, GLsizei count) {
         }
 #ifndef BARONY_PS3_CPU_MODELS
         if(!pick && first==0 && b.source.model.data && end==b.source.model.vertexCount()) {
+            BNY_RENDER_TIMER(Submit);
+            BNY_RENDER_TIMER(Cull);
             const auto mvp=models::product(b.u[Proj],models::product(b.u[View],b.u[Model]));
             if(bounds(b.source.model).offscreen(mvp,b.u,&b.state,end)) {
 #ifdef BARONY_PS3_DEBUG_PROFILE
@@ -879,6 +1055,7 @@ void submit(GLenum mode, GLint first, GLsizei count) {
 #endif
                 return;
             }
+            BNY_RENDER_END(Cull);
             const auto r=models::draw(b.state,b.p,b.source.model,b.light,b.scene,mvp);
             if(r==gpu::mesh::Result::Drawn) return;
             if(r==gpu::mesh::Result::Failed){fail(GL_INVALID_OPERATION);return;}

@@ -1,4 +1,4 @@
-"""Compare complete PS3 visibility and minimap outputs with the desktop algorithms."""
+"""Compare PS3 tile, chunk and minimap visibility with the desktop algorithms."""
 
 from pathlib import Path
 import subprocess
@@ -10,13 +10,18 @@ FIXTURE = r"""
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <random>
 #include <set>
 #include <vector>
+#include "platform/ps3/spu/abi.h"
+#include "platform/ps3/spu/kernel.h"
+#include "platform/ps3/spu/opacity.h"
 using Uint32 = uint32_t;
 using Uint64 = uint64_t;
 using Sint32 = int32_t;
@@ -59,10 +64,130 @@ namespace stock {
 }
 #define BARONY_PS3
 namespace ppu {
+#include "platform/ps3/spu/dispatch.hpp"
+// Replace the hardware mailbox and DMA only. Run the production snapshot,
+// worker kernels, tie checks and fallback, including a delayed mask signal.
+namespace barony::spu {
+enum Mode { Normal, Unavailable, Rejected, Timeout, TooManyTies, WrongTie };
+Mode mode;
+alignas(128) unsigned char src[inputBytes], dst[outputBytes];
+bool pending, publish;
+unsigned rawJobs, largeJobs, consumed;
+bool ready() { return !pending && mode!=Unavailable; }
+void* input() { return src; }
+const void* output() { return dst; }
+bool maskReady() { return pending && publish; }
+bool finish(unsigned) {
+    assert(pending);
+    pending=false;
+    return mode!=Timeout;
+}
+bool submit(unsigned count,unsigned bytes,unsigned result,const void* params,unsigned length) {
+    assert(ready() && count==1 && length==sizeof(ViewParams));
+    if(mode==Rejected) return false;
+    const auto& p=*static_cast<const ViewParams*>(params);
+    const unsigned cells=p.w*p.h, padded=(cells+15)&~15u;
+    assert(bytes==offsetof(ViewInput,blocked)+(p.rawTiles ? 0 : padded));
+    const unsigned chunks=((p.w+3)/4)*((p.h+3)/4);
+    assert(result==((offsetof(ViewOutput,visible)+cells+chunks+15)&~15u));
+    assert(bytes<=BARONY_SPU_CHUNK && result<=BARONY_SPU_CHUNK);
+    ViewInput in{};
+    std::memcpy(&in,src,bytes);
+    if(p.rawTiles) {
+        assert(p.rawTiles==int(cells) && padded<=VIEW_TILE_LIMIT);
+        std::vector<int32_t> tiles(3*padded);
+        std::memcpy(tiles.data(),src+VIEW_RAW,12*padded);
+        barony_opacity(tiles.data(),in.blocked,padded,p.transparent);
+        barony_neighbors(in.blocked,dst+VIEW_RAW,cells,p.h);
+        if(mode==Normal) ++rawJobs;
+    } else {
+        assert(padded>VIEW_TILE_LIMIT);
+        if(mode==Normal) ++largeJobs;
+    }
+    auto* out=::new (dst) ViewOutput;
+    std::memset(out->visible+cells,0xff,chunks);
+    barony_kernel(&in,out,count,0,params);
+    if(mode==Timeout || mode==TooManyTies || mode==WrongTie) {
+        // An all-zero mask cannot be valid. The camera tile is always visible.
+        std::memset(out->visible,0,cells);
+        out->ambiguous=mode==TooManyTies ? VIEW_TIES+1 : mode==WrongTie;
+        out->ties[0]=(p.x<<16)|(p.y<<8); // camera tile incorrectly marked behind
+    }
+    pending=true;
+    publish=false;
+    return true;
+}
+}
 #include "draw.inc"
 }
 
+void checkWorker(view_t& cam,const bool* expected,ppu::barony::spu::Mode mode) {
+    namespace spu=ppu::barony::spu;
+    const unsigned cells=map.width*map.height;
+    const unsigned chunks=((map.width+3)/4)*((map.height+3)/4);
+    spu::mode=mode;
+    std::fill_n(cam.vismap,cells,false);
+    spu::beginVisibility(map,cam);
+    const bool sent=cells<=VIEW_CELLS && mode!=spu::Unavailable && mode!=spu::Rejected;
+    assert(spu::pending==sent && !spu::tileMask(map,cam));
+    assert(!spu::takeChunkMask(map,cam,chunks));
+    spu::publish=true;
+    const auto* mask=spu::tileMask(map,cam);
+    assert(bool(mask)==(sent && cells<=VIEW_TILE_LIMIT));
+    if(mask) {
+        const auto blocked=[&](unsigned i){return unsigned(i>=cells || stock::testTileOccludes(map,i*3));};
+        for(unsigned i=0;i<cells;++i)
+            assert(mask[i]==(blocked(i)|(blocked(i+1)<<1)|(blocked(i+map.height)<<2)|
+                              (blocked(i-1)<<3)|(blocked(i-map.height)<<4)));
+    }
+    spu::finishVisibility(map,cam);
+    assert(!spu::pending && !spu::tileMask(map,cam));
+    assert(!std::memcmp(cam.vismap,expected,cells));
+    // Reuse DMA memory before drawing. Only an accepted snapshot may survive.
+    std::memset(spu::dst,0xff,sizeof(spu::dst));
+    const auto* flags=spu::takeChunkMask(map,cam,chunks);
+    if(flags) {
+        assert(sent && mode==spu::Normal);
+        ++spu::consumed;
+        unsigned index=0;
+        for(int x=0;x<map.width;x+=4) for(int y=0;y<map.height;y+=4) {
+            bool visible=false;
+            for(int i=x;i<std::min(x+4,map.width);++i)
+                for(int j=y;j<std::min(y+4,map.height);++j)
+                    visible |= expected[i*map.height+j];
+            assert(flags[index++]==visible);
+        }
+        assert(index==chunks);
+    }
+    assert(!spu::takeChunkMask(map,cam,chunks));
+}
+
+void checkChunkReuse(view_t& cam) {
+    namespace spu=ppu::barony::spu;
+    spu::mode=spu::Normal;
+    auto run=[&] { spu::beginVisibility(map,cam); spu::finishVisibility(map,cam); };
+    // A 1x1 level always has one visible chunk and no uncertain cone tests.
+    run();
+    const auto* flags=spu::takeChunkMask(map,cam,1);
+    assert(flags && flags[0]==1);
+    auto other=map;
+    run();
+    assert(!spu::takeChunkMask(other,cam,1));
+    run();
+    assert(!spu::takeChunkMask(map,cameras[1],1));
+    run();
+    assert(!spu::takeChunkMask(map,cam,2)); // appended custom chunk
+    run();
+    ppu::occlusionCulling(map,cam);
+    assert(!spu::takeChunkMask(map,cam,1));
+    run();
+    spu::mode=spu::Rejected;
+    run();
+    assert(!spu::takeChunkMask(map,cam,1));
+}
+
 int main() {
+    namespace spu=ppu::barony::spu;
     std::mt19937 random(1409);
     constexpr int dim = MINIMAP_MAX_DIMENSION;
     static bool a[dim*dim], b[dim*dim];
@@ -70,9 +195,9 @@ int main() {
     static Sint32 tiles[dim*dim*MAPLAYERS];
     auto& cam = cameras[0];
     int cases = 0;
-    for (int n = 0; n < 320; ++n) {
-        const int w = n < 4 ? 1 : n < 8 ? dim : 2 + random()%79;
-        const int h = n < 2 ? 1 : n < 8 ? dim : 2 + random()%79;
+    for (int n = 0; n <= 320; ++n) {
+        const int w = n==320 ? 120 : n < 4 ? 1 : n < 8 ? dim : 2 + random()%79;
+        const int h = n==320 ? 120 : n < 2 ? 1 : n < 8 ? dim : 2 + random()%79;
         map = {w, h, tiles, (n%3 == 1) ? "Caves" : "Labyrinth", (n%3 == 2) ? "fortress" : ""};
         auto& lights = lightmaps[1];
         lights.resize(w*h);
@@ -107,6 +232,11 @@ int main() {
                 std::fprintf(stderr, "Visibility mismatch on map %d pass %d\n", n, pass);
                 return 1;
             }
+            checkWorker(cam,a,spu::Normal);
+            if(!n && !pass) checkChunkReuse(cam);
+            if(n==12 || n==320)
+                for(auto mode:{spu::Unavailable,spu::Rejected,spu::Timeout,spu::TooManyTies,spu::WrongTie})
+                    checkWorker(cam,a,mode);
             sequential = n & 1;
             parallel = n & 2;
             rays = n%3 ? 100 : 77;
@@ -125,6 +255,11 @@ int main() {
         }
     }
     std::printf("Matched %d visibility grids and %d local/remote minimaps\n", cases, cases*2);
+    assert(spu::rawJobs && spu::largeJobs);
+    assert(spu::consumed>cases/2);
+    std::printf("Matched %u accepted 4x4 chunk masks\n",spu::consumed);
+    std::printf("Checked %u raw and %u precomputed worker jobs plus PPU fallback paths\n",
+                spu::rawJobs,spu::largeJobs);
 }
 """
 
@@ -148,7 +283,7 @@ if __name__ == "__main__":
         Path(tmp, "draw.inc").write_text(extract((root / "src/draw.cpp").read_text()))
         Path(tmp, "test.cpp").write_text(FIXTURE)
         for flags in (["-O2"], ["-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-no-pie"]):
-            subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+            subprocess.run(["g++", "-I", str(root), "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                             "-Wno-sign-compare", "-ffp-contract=off", *flags, "test.cpp", "-o", "probe"],
                            cwd=tmp, check=True)
             subprocess.run(["./probe"], cwd=tmp, check=True)

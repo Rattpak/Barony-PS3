@@ -133,6 +133,21 @@ int main() {
         check(in,21,21,10.5+d,10.5,0,0); // two-tile and cone ties
         check(in,21,21,10.2,10.2,0,std::sqrt(.5f)+d);
     }
+    // Exercise consecutive jobs on one SPU. Keep the camera in one tile,
+    // turn through the cone, then open and close a gap in an opaque wall.
+    const unsigned priorFallback=fallback;
+    for(int y=0;y<24;++y) in.blocked[18*24+y]=1;
+    for(int i=0;i<24;++i)
+        check(in,32,24,4.1+i*.03,12.8-i*.02,i*.27f,.173648f);
+    for(int i=0;i<6;++i) {
+        in.blocked[18*24+12]^=1;
+        check(in,32,24,4.5,12.5,0,.173648f);
+    }
+    // Same bytes, different source tile. Then preserve the linear origin
+    // and cell count while changing the map stride (5*24+12 == 4*32+4).
+    check(in,32,24,5.5,12.5,0,.173648f);
+    check(in,24,32,4.5,4.5,0,.173648f);
+    if(fallback!=priorFallback) return 1;
     for(int i=0;i<3000;++i) {
         const int w=1+rng()%100,h=1+rng()%100;
         const double x=unit(rng)*w,y=unit(rng)*h;

@@ -32,6 +32,7 @@
 #include "platform/ps3/spu/view.h"
 #include "platform/ps3/spu/visibility.hpp"
 #include "platform/ps3/metrics/scene_check.hpp"
+#include "platform/ps3/metrics/render_cost.hpp"
 #ifdef BARONY_PS3_DEBUG_PROFILE
 #include "platform/ps3/game.hpp"
 #include <sys/systime.h>
@@ -2172,6 +2173,9 @@ struct ViewCone {
 
 void drawEntities3D(view_t* camera, int mode)
 {
+#ifdef BARONY_PS3
+    BNY_RENDER_TIMER(Entities);
+#endif
 #ifndef EDITOR
     static ConsoleVariable<bool> cvar_drawEnts("/draw_entities", true);
 	if (!*cvar_drawEnts) {
@@ -4009,6 +4013,12 @@ namespace {
 const map_t* activeMap;
 const view_t* activeView;
 const unsigned char* mask;
+struct {
+    const map_t* level;
+    const view_t* view;
+    unsigned width, height;
+    unsigned char flags[VIEW_CHUNKS];
+} chunkMask;
 #if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
 unsigned submitted, applied, ambiguous, late, checked, mismatches, masks;
 uint64_t prepareUs, waitUs, referenceUs;
@@ -4045,7 +4055,7 @@ bool dispatchView(map_t& level, view_t& camera, int cx, int cy, const ViewCone& 
     const ViewParams p{w, h, cx, cy, cone.forwardX, cone.forwardY, cone.cutoff,
                        raw ? w*h : 0, TRANSPARENT_TILE};
     const unsigned src = offsetof(ViewInput,blocked) + (raw ? 0 : padded);
-    const unsigned dst = (offsetof(ViewOutput,visible) + w*h + align) & ~align;
+    const unsigned dst = (offsetof(ViewOutput,visible) + w*h + view_chunk_count(w,h) + align) & ~align;
     if (!submit(1, src, dst, &p, sizeof p)) return false;
     activeView = &camera;
     activeMap = &level;
@@ -4068,6 +4078,15 @@ const unsigned char* tileMask(const map_t& level, const view_t& camera)
 #endif
     return static_cast<const unsigned char*>(output()) + VIEW_RAW;
 }
+
+const unsigned char* takeChunkMask(const map_t& level, const view_t& camera, unsigned count)
+{
+    const bool use = chunkMask.view == &camera && chunkMask.level == &level &&
+        chunkMask.width == level.width && chunkMask.height == level.height &&
+        count == view_chunk_count(level.width, level.height);
+    chunkMask.view = nullptr;
+    return use ? chunkMask.flags : nullptr;
+}
 }
 
 static void cullView(map_t& map, view_t& camera, bool offload)
@@ -4075,6 +4094,10 @@ static void cullView(map_t& map, view_t& camera, bool offload)
 void occlusionCulling(map_t& map, view_t& camera)
 #endif
 {
+#ifdef BARONY_PS3
+    // Invalidate even when this pass skips culling or runs entirely on the PPU.
+    barony::spu::chunkMask.view = nullptr;
+#endif
 	// cvars
 #ifndef EDITOR
     static ConsoleVariable<bool> disabled("/skipculling", false);
@@ -4424,6 +4447,7 @@ void finishVisibility(map_t& level, view_t& camera)
         }
     }
     const unsigned size = level.width * level.height;
+    const unsigned chunks = view_chunk_count(level.width, level.height);
 #if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(NDEBUG)
     waitUs += sysGetSystemTime() - begin;
     if (!complete) ++late;
@@ -4446,6 +4470,16 @@ void finishVisibility(map_t& level, view_t& camera)
                 (blocked(i-1)<<3) | (blocked(i-level.height)<<4);
             match = tiles[i] == expected;
         }
+        unsigned index = 0;
+        for (unsigned x=0; match && x<level.width; x+=4) {
+            for (unsigned y=0; match && y<level.height; y+=4) {
+                bool visible = false;
+                for (unsigned i=x; i<x+4 && i<level.width; ++i)
+                    for (unsigned j=y; j<y+4 && j<level.height; ++j)
+                        visible |= camera.vismap[i*level.height+j];
+                match = out->visible[size + index++] == visible;
+            }
+        }
         if (!match) {
             ++mismatches;
             scene_check::failed = true;
@@ -4463,8 +4497,15 @@ void finishVisibility(map_t& level, view_t& camera)
         platform::log(line);
     }
 #endif
-    if (use) std::memcpy(camera.vismap, out->visible, size);
-    else occlusionCulling(level, camera);
+    if (use) {
+        std::memcpy(camera.vismap, out->visible, size);
+        // Keep the accepted flags independent of the worker's next DMA.
+        std::memcpy(chunkMask.flags, out->visible + size, chunks);
+        chunkMask.level = &level;
+        chunkMask.view = &camera;
+        chunkMask.width = level.width;
+        chunkMask.height = level.height;
+    } else occlusionCulling(level, camera);
 }
 }
 #endif

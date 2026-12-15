@@ -52,6 +52,34 @@ static inline void view_push(unsigned* stack, unsigned* top, unsigned char* seen
     }
 }
 
+// Reduce the final mask, including its one-tile border, in createChunks order.
+// A complete 4x4 chunk is four packed words. The last row/column can be short.
+static inline void view_chunks(unsigned char* tiles, int w, int h)
+{
+    unsigned char* dst = tiles + w*h;
+    for (int x = 0; x < w; x += 4) {
+        int y = 0;
+        if (x+4 <= w) {
+            for (; y+4 <= h; y += 4) {
+                const unsigned char* row = tiles + x*h + y;
+                unsigned a, b, c, d;
+                memcpy(&a, row, 4);
+                memcpy(&b, row+h, 4);
+                memcpy(&c, row+2*h, 4);
+                memcpy(&d, row+3*h, 4);
+                *dst++ = (a | b | c | d) != 0;
+            }
+        }
+        for (; y < h; y += 4) {
+            unsigned visible = 0;
+            for (int i = x; i < x+4 && i < w; ++i)
+                for (int j = y; j < y+4 && j < h; ++j)
+                    visible |= tiles[i*h+j];
+            *dst++ = visible != 0;
+        }
+    }
+}
+
 static inline void barony_kernel(const void* input, void* output, unsigned count,
                                  unsigned first, const void* params)
 {
@@ -69,6 +97,20 @@ static inline void barony_kernel(const void* input, void* output, unsigned count
     static unsigned char seen[VIEW_CELLS];
     const unsigned sx = (1u << 24) + h, sy = (1u << 16) + 1;
     const int origin = p->x*h + p->y;
+    // Rays start at integer tiles. Turning and moving within the camera tile
+    // change the cone, but not the line walks. Keep only those answers in
+    // local store and compare every opacity byte before reusing them.
+    static unsigned char previous[VIEW_CELLS] __attribute__((aligned(16)));
+    static unsigned char rays[VIEW_CELLS] __attribute__((aligned(16)));
+    static int lastW, lastH, lastOrigin;
+    if (w != lastW || h != lastH || origin != lastOrigin ||
+        memcmp(previous, in->blocked, w*h) != 0) {
+        memcpy(previous, in->blocked, w*h);
+        memset(rays, 0, w*h);
+        lastW = w;
+        lastH = h;
+        lastOrigin = origin;
+    }
     unsigned top = 1, ambiguous = 0;
     memcpy(seen, in->blocked, w*h);
     memset(out->visible, 0, w*h);
@@ -95,7 +137,9 @@ static inline void barony_kernel(const void* input, void* output, unsigned count
                 if (ambiguous < VIEW_TIES) out->ties[ambiguous] = (x<<16) | (y<<8) | front;
                 ++ambiguous;
             }
-            if (!front || !view_line(in, sources, n, x, y, i, h)) continue;
+            if (!front) continue;
+            if (!rays[i]) rays[i] = 1 + view_line(in, sources, n, x, y, i, h);
+            if (rays[i] == 1) continue;
         }
         for (int j = x ? i-h : i; j <= (x+1<w ? i+h : i); j += h) {
             if (y) out->visible[j-1] = 1;
@@ -107,5 +151,6 @@ static inline void barony_kernel(const void* input, void* output, unsigned count
         if (x) view_push(stack, &top, seen, item - sx);
         if (y) view_push(stack, &top, seen, item - sy);
     }
+    view_chunks(out->visible, w, h);
     out->ambiguous = ambiguous;
 }

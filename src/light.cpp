@@ -14,6 +14,7 @@
 #include "draw.hpp"
 #ifdef BARONY_PS3
 #include "platform/ps3/light_falloff.hpp"
+#include "platform/ps3/torch_rays.hpp"
 #endif
 
 /*-------------------------------------------------------------------------------
@@ -31,6 +32,11 @@ light_t* lightSphereShadow(int index, Sint32 x, Sint32 y, Sint32 radius, float r
 #ifdef BARONY_PS3
     barony::render::LightFalloff attenuation(radius, exp);
     const bool centerInMap = x >= 0 && y >= 0 && x < map.width && y < map.height;
+    namespace torch = barony::render::torch;
+    const bool useRays = radius == torch::Radius && x >= torch::Inner && y >= torch::Inner
+        && x + torch::Inner < map.width && y + torch::Inner < map.height;
+    const auto walls = useRays ? torch::obstacles<MAPLAYERS, TRANSPARENT_TILE>(
+        &map.tiles[OBSTACLELAYER + (x * map.height + y) * MAPLAYERS], map.height) : torch::Mask{};
     // These offsets are integers. Avoid converting them to double for
     // the out-of-line sgn(real_t) on every step of a shadow ray.
     constexpr auto sgn = [](int d) { return (d > 0) - (d < 0); };
@@ -81,7 +87,9 @@ light_t* lightSphereShadow(int index, Sint32 x, Sint32 y, Sint32 radius, float r
                 
                 // line test
 #ifdef BARONY_PS3
-                if (centerInMap) {
+                if (useRays) {
+                    if (walls.intersects(torch::paths.rays[dx + torch::Radius][dy + torch::Radius])) continue;
+                } else if (centerInMap) {
                     // Both endpoints are in bounds. Move directly through
                     // the obstacle layer with the same tie rule as below.
                     const int stepX = -sgn(dx) * MAPLAYERS * map.height;

@@ -96,6 +96,54 @@ void edges() {
     CHECK(cover.size==Cover::capacity && hidden(-2));
     cover.reset();
     CHECK(!cover.size && !hidden(-2));
+    float vp[16]={1};
+    const auto draw=[&](bool scan) {
+        cover.reset(); // depth clear before each new camera pass
+        cover.reset(true,vp);
+        CHECK(cover.recording && cover.scan==scan);
+        record(s,q);
+        CHECK(cover.size==unsigned(scan));
+    };
+    draw(true);
+    CHECK(cover.obscured(lo,hi,-2,.0001f,0)); // first bound only
+    for(unsigned i=0;i<7;++i) {
+        draw(false);
+        CHECK(!hidden(-2));
+    }
+    draw(true);
+    CHECK(hidden(-2));
+    draw(true);
+    draw(false);
+    vp[15]=1;
+    draw(true);
+    cover.reset(true);
+    record(s,q);
+    CHECK(hidden(-2));
+}
+void replacement() {
+    const auto s=state();
+    Cover cover{};
+    cover.reset(true);
+    auto fill=[&](float x,float y,float h) {
+        const auto a=vertex(x-h,y-h),b=vertex(x+h,y-h),c=vertex(x+h,y+h),d=vertex(x-h,y+h);
+        const Quad q={a,b,c,a,c,d};
+        for(unsigned i=0;i<Cover::capacity;++i) cover.record(s,q.data(),6);
+        CHECK(cover.size==Cover::capacity);
+    };
+    auto hides=[&](float x,float y) {
+        const float lo[]={10*x-.2f,10*y-.2f,8,10},hi[]={10*x+.2f,10*y+.2f,8,10};
+        return cover.obscured(lo,hi,-2,.0001f,3000);
+    };
+    fill(-.5f,-.5f,.2f);
+    CHECK(hides(-.5f,-.5f) && !hides(.5f,.5f));
+    fill(.5f,.5f,.25f);
+    CHECK(!hides(-.5f,-.5f) && hides(.5f,.5f));
+    fill(-2.f,0,.3f); // Retain the original area ranking, skip every edge test.
+    CHECK(!(cover.xMask[0] | cover.xMask[1] | cover.yMask[0] | cover.yMask[1]));
+    fill(0,0,.4f);
+    CHECK(hides(0,0));
+    cover.reset(true);
+    CHECK(!hides(0,0));
 }
 void randomized() {
     std::mt19937 rng(0x577d97u);
@@ -119,7 +167,13 @@ void randomized() {
         const float w=5+200*r(),w2=w*(1+.3f*r()),gap=-w*(.01f+.8f*r());
         const float x=(cx+r()-.5f)*w,y=(cy+r()-.5f)*w,ex=r()*w*.25f,ey=r()*w*.25f;
         float lo[]={x-ex,y-ey,w+gap,w},hi[]={x+ex,y+ey,w2+gap,w2};
-        if(!cover.obscured(lo,hi,gap,1e-5f*w,4096)) continue;
+        const bool hidden=cover.obscured(lo,hi,gap,1e-5f*w,4096);
+        // Bypass only the broad phase and compare each decision, including
+        // wall bounds crossing an axis or extending beyond the viewport.
+        const unsigned mask=cover.size ? 0x80000000u : 0;
+        cover.xMask[0]=cover.xMask[1]=cover.yMask[0]=cover.yMask[1]=mask;
+        CHECK(cover.obscured(lo,hi,gap,1e-5f*w,4096)==hidden);
+        if(!hidden) continue;
         ++hits;
         cwHits+=s.frontCW;
         for(double z:{double(w),double(w2)}) {
@@ -137,4 +191,4 @@ void randomized() {
     std::printf("PASS 100000 world covers: %u rejected, %u CW, %u coverage/depth checks\n",hits,cwHits,points);
 }
 }
-int main() { edges(); randomized(); }
+int main() { edges(); replacement(); randomized(); }

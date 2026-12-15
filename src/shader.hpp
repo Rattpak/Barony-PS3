@@ -4,6 +4,9 @@
 #include <vector>
 #include <unordered_map>
 #include <string>
+#ifdef BARONY_PS3
+#include "platform/ps3/uniforms.hpp"
+#endif
 
 // A shader is composed of multiple sources, compiled and linked into a single program.
 // Each source can be a particular type: vertex, geometry, or fragment.
@@ -23,7 +26,12 @@ public:
 
     bool bind();                        // bind the shader program
     static void unbind();               // unbind the shader program
+#ifdef BARONY_PS3
+    // All precompiled RSX programs share locations. Fold literal names at the call site.
+    constexpr int uniform(const char* key) { return barony::render::uniforms::location(key); }
+#else
     int uniform(const char* name);      // return a handle to a shader variable within the compiled program
+#endif
     bool isInitialized() const { return program != 0; }
 
     enum class Type {

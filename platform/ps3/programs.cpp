@@ -22,33 +22,6 @@ constexpr Entry programs[]={
     {"voxelBrightShader",Pipeline::Voxel},{"voxelDitheredShader",Pipeline::Voxel},
     {"voxelBrightDitheredShader",Pipeline::Voxel}
 };
-constexpr const char* fields[]={
-    "uProj","uView","uModel","uSection","uColorRemap","uMatrix0","uMatrix1",
-    "uColor","uLightFactor","uLightColor","uColorAdd","uCameraPos","uFogColor",
-    "uFogDistance","uMapDims","uDitherAmount","uScroll","uBrightness","uGamma",
-    "uExposure","uTexture","uTextures","uLightmap","uTexturemap","uAngle1",
-    "uAngle2","uRadius1","uRadius2","uInnerColor","uOuterColor","uTicks"
-};
-static_assert(sizeof(fields)/sizeof(fields[0])==br::Count);
-
-// Locations are identical across all precompiled programs. Use the first
-// few characters to narrow the candidates without allocating std::strings.
-constexpr unsigned bucket(const char* name) {
-    unsigned h=0;
-    for(unsigned i=0;i<5 && name[i];++i) h=h*33u+unsigned(name[i]);
-    return h%64;
-}
-struct Locations {
-    int heads[64]{}, next[br::Count]{};
-    constexpr Locations() {
-        for(int i=0;i<br::Count;++i) {
-            auto& first=heads[bucket(fields[i])];
-            next[i]=first;
-            first=i+1;
-        }
-    }
-};
-constexpr Locations locations{};
 
 void setField(GLint index,int count,const float* v,int length) {
     if(index==-1) return;
@@ -114,12 +87,6 @@ bool Shader::bind(){
     return true;
 }
 void Shader::unbind(){ctx.program=0;ctx.bound=nullptr;}
-int Shader::uniform(const char* key) {
-    if(!key) return -1;
-    for(int n=locations.heads[bucket(key)];n;n=locations.next[n-1])
-        if(!std::strcmp(key,fields[n-1])) return n-1;
-    return -1;
-}
 
 extern "C" {
 void glUniform1f(GLint i,GLfloat f){setField(i,1,&f,1);}

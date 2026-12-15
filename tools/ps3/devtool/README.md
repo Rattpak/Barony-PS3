@@ -26,7 +26,7 @@ The demo displays a **Simulation** badge and generates telemetry in memory. Comm
 
 Your PS3 can stay offline at `10.1.1.2`. Leave its dedicated Ethernet adapter on your Windows PC at `10.1.1.1`. The PC reaches the host over a second network connection. Use matching Barony v5.0.2 games. A PS3 host needs a port build that supports the console's own LAN address.
 
-1. On a PS3 running 1.12.2, your friend can set **Settings → Online → LAN → Port** (default UDP **57165**) and optionally enable **Request UPnP**. Confirm the settings, select **Host LAN Party** and stay in the lobby. On a compatible PC, use the LAN host option.
+1. On a PS3 running 1.12.2 or later, your friend can set **Settings → Online → LAN → Port** (default UDP **57165**) and optionally enable **Request UPnP**. Confirm the settings, select **Host LAN Party** and stay in the lobby. On a compatible PC, use the LAN host option.
 2. For internet play, the host's router must map a UDP port to that device's LAN IPv4 and game port. If no automatic mapping is active, the router owner can forward one UDP port manually. For example, external UDP `58000` can map to `192.168.1.42:57165` on the host's network. Use the actual device address. The host shares the router's public IPv4 and external UDP port with you privately. On the same LAN, use the device's local IPv4 and game port directly.
 3. In **Network** choose **Direct IPv4**. Enter the address and UDP port from step 2, or paste both as `IP:port` into **Host IPv4**. Select **Start relay**. Wait for **Waiting for PS3**.
 4. On your console choose **Direct Connect** and join **10.1.1.1:57165**. This address stays fixed even when the external port is different. The host can start when you appear in the lobby.

@@ -1,40 +1,46 @@
-# Preparing your own data
+# Playing Barony on PS3
 
-The utility reads an installed copy of Barony and builds a private `BaronyData` directory. It cannot install the PS3 application. You can check compatibility before preparing any files for transfer.
+## Copy the game files from Steam
 
-## Check a Steam installation
+These steps are for **PS3 port 1.12.3 and later** and **Barony v5.0.2** on Steam (build `22630456`). The game package includes the manifest. You can copy the files directly without a PC setup tool.
 
-The known data set is **Barony v5.0.2, Steam BuildID 22630456**. The utility checks the contents of 13,872 files. Updated versions, mods that replace base files and incomplete installations may fail verification.
+1. Install the Barony PS3 game package from the XMB. If you're updating a working installation, keep your existing data and saves. You can skip the copy steps and launch the game.
+2. In Steam, right-click **Barony** and choose **Manage → Browse local files**.
+3. For a new installation, create the destination folder on the PS3. Copy the items below, including all subfolders, and keep the original capitalization. If you use FTP, select binary transfer mode.
 
-1. In Steam, open Barony's **Manage** menu and choose **Browse local files**. Locate the folder containing `maps` and `sound`.
-2. Install Python 3.11 or newer. From the repository root in PowerShell, assemble the portable tool. Choose a fresh ZIP filename if the destination already exists.
+| | Path |
+| --- | --- |
+| From Steam | `<Steam library>\steamapps\common\Barony` |
+| To the PS3 | `/dev_hdd0/game/BNYPS3001/USRDIR/BaronyData/` |
 
-~~~powershell
-New-Item -ItemType Directory -Force out/ps3 | Out-Null
-py -3 tools/ps3/data_kit/build.py out/ps3/Barony-PS3-Setup.zip
-~~~
+**Copy these 11 folders** into `BaronyData`.
 
-3. Extract the ZIP outside the Steam library to a writable folder with at least 1 GB free. Keep `Prepare.py` and the extracted `lib` folder together. Open PowerShell in the folder containing `Prepare.py`. Substitute your Steam installation path below.
+```text
+books    data    fonts    images    items    lang
+maps     models  music    sound     themes
+```
 
-~~~powershell
-py -3 Prepare.py --check-only "D:\SteamLibrary\steamapps\common\Barony"
-~~~
+**Copy these five files** from the top level of the Steam folder into the same `BaronyData` folder.
 
-4. After `PASS`, run the command again without `--check-only`, or double-click `Prepare.py` and select the installation. The utility verifies the inputs, copies the required files and verifies the result. An existing `BaronyData` directory is checked in place. It will not be overwritten.
+```text
+gamecontrollerdb.txt
+npcnames-female.txt
+npcnames-male.txt
+playernames-female.txt
+playernames-male.txt
+```
 
-The expected layout has `BaronyData/Barony.manifest` directly inside the generated directory. If verification fails, check the game version and whether any base files changed. Keep the output private. Everyone using the port should generate their own copy.
+Wait for the transfer to finish, then launch **Game → Barony**. Single player works with the PC disconnected.
 
-## Where the standalone build looks
+## If the game can't find the data
 
-For an already installed, compatible build, the game checks for a readable manifest in this order. The two internal paths require the console to authorize the corresponding content directory.
+Check that `BaronyData/maps/levels.txt` and `BaronyData/gamecontrollerdb.txt` exist under `USRDIR`. An extra `Barony` folder inside `BaronyData` will prevent the game from finding them. Leave `Barony.manifest` next to `EBOOT.BIN` in `USRDIR`.
 
-| Order | Directory | Use |
-| --- | --- | --- |
-| 1 | `/dev_usb000/BaronyData/` | Copy the entire folder to the root of a PS3-readable FAT32 drive. Leave it connected during play. |
-| 2 | `/dev_hdd0/game/BNYPS3001-DATA/USRDIR/BaronyData/` | Separate game data managed by the title. |
-| 3 | `/dev_hdd0/game/BNYPS3001/USRDIR/BaronyData/` | Data inside the installed title. |
+The game looks for `maps/levels.txt` in the following order. A partial copy in the first folder can take precedence over a complete copy in another location.
 
-Avoid overwriting any existing title or save. Development builds used internal storage. A clean standalone installation and running from USB still need hardware verification.
+1. Installed game folder at `/dev_hdd0/game/BNYPS3001/USRDIR/BaronyData/`
+2. Existing game data at `/dev_hdd0/game/BNYPS3001-DATA/USRDIR/BaronyData/`
+3. FAT32 USB drive at `/dev_usb000/BaronyData/`
 
 ## DualShock 3 controls
 

@@ -5,6 +5,7 @@
 #include <sys/spu_thread.h>
 #include "kernel.h"
 #include "opacity.h"
+#include "roof.h"
 
 _Static_assert(sizeof(BaronySpuJob) == 16 + BARONY_SPU_PARAMS, "SPU command ABI");
 
@@ -75,10 +76,14 @@ int main(uint64_t mailbox, uint64_t srcEA, uint64_t dstEA)
             // This also drains the previous chunk's write before reusing dst.
             drain();
             const ViewParams* p = (const ViewParams*)job.params;
-            if (p->rawTiles > 0 && p->rawTiles <= VIEW_TILE_LIMIT &&
-                job.inputStride == offsetof(ViewInput, blocked))
-                prepare_tiles(srcEA, dstEA, mailbox, ticket);
-            barony_kernel(src, dst, count, first, job.params);
+            if (p->w == BARONY_ROOF) {
+                roof_solve((const RoofJob*)job.params,(const RoofCells*)src,(RoofCells*)dst);
+            } else {
+                if (p->rawTiles > 0 && p->rawTiles <= VIEW_TILE_LIMIT &&
+                    job.inputStride == offsetof(ViewInput, blocked))
+                    prepare_tiles(srcEA, dstEA, mailbox, ticket);
+                barony_kernel(src, dst, count, first, job.params);
+            }
             __asm__ volatile("" ::: "memory");
             mfc_put(dst, dstEA + first * job.outputStride, count * job.outputStride, DMA_TAG, 0, 0);
             first += count;

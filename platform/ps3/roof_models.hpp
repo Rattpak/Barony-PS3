@@ -134,6 +134,9 @@ inline uint64_t hiddenBlocks(const gpu::State& state,voxels::View view,
     if(!(x>=0 && x<layer.width && z>=0 && z<layer.height && model[13]==47 &&
          model[3]==0 && model[7]==0 && model[11]==0 && model[15]==1 &&
          std::max(std::fabs(x-layer.x),std::fabs(z-layer.z))>=3)) return 0;
+#ifdef __PPU__
+    layer.resolve();
+#endif
     static Blocks meshes[4]{};
     auto& blocks=meshes[index];
     if(!blocks.count || blocks.revision!=revision) blocks.build(view,revision);

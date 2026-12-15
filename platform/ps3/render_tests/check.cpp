@@ -183,15 +183,30 @@ void guiTargets()
 }
 void programs()
 {
+    Shader probe;
+    CHECK(probe.uniform(nullptr)==-1 && probe.uniform("")==-1 && probe.uniform("u")==-1);
+    for(int i=0;i<render::Count;++i) {
+        std::string key=render::uniforms::fields[i];
+        CHECK(probe.uniform(key.c_str())==i);
+        key[0]='x'; // same slot, different name
+        CHECK(probe.uniform(key.c_str())==-1);
+    }
     for (const auto *name : {"framebuffer","hdr framebuffer","2D image shader","minimap shader",
          "line shader","gear shader","skyShader","worldDarkShader","worldShader",
          "worldDitheredShader","spriteShader","spriteBrightShader","spriteDitheredShader",
          "spriteUIShader","voxelShader","voxelBrightShader","voxelDitheredShader",
          "voxelBrightDitheredShader"}) {
         auto p=shader(name);
+        auto* bound=render::ctx.bound;
+        CHECK(bound && bound==&render::ctx.programs.at(render::ctx.program));
+        render::ctx.programs.rehash(64);
+        CHECK(bound==render::ctx.bound && bound==&render::ctx.programs.at(render::ctx.program));
         CHECK(p.uniform("absent")==-1);
         glUniform1f(-1,.5f);
         p.destroy();
+        CHECK(!render::ctx.bound);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        checkError(GL_INVALID_OPERATION);
         CHECK(!p.bind());
         checkError();
     }

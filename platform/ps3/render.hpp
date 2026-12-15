@@ -5,6 +5,7 @@
 #include <SDL_opengl.h>
 #include "gpu/gpu.hpp"
 #include "world_corners.hpp"
+#include "uniforms.hpp"
 #include "src/shader.hpp"
 #include <algorithm>
 #include <array>
@@ -18,12 +19,6 @@ using namespace barony::gpu;
 using Bytes=std::vector<unsigned char>;
 enum class Pipeline {
     Image, Minimap, Frame, World, Occluder, Sky, Voxel, Sprite, Arc, Line
-};
-enum Uniform {
-    Proj, View, Model, Section, Remap, Matrix0, Matrix1,
-    Color, Factor, Light, Add, Camera, FogColor, FogDistance, MapDims, Dither,
-    Scroll, Brightness, Gamma, Exposure, Tex, Textures, Lightmap, Texturemap,
-    Angle1, Angle2, Radius1, Radius2, Inner, Outer, Ticks, Count
 };
 struct Values {
     float v[16]{};

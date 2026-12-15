@@ -30,6 +30,8 @@ bool syncTexture(Texture& t) {
     return true;
 }
 void destroy() {
+    ++corners::contextEpoch;
+    corners::sampledLightmap=nullptr;
     for(auto& entry:ctx.textures) if(entry.second.device) release(entry.second.device);
     ctx=Context{};
     cover::world.reset();
@@ -196,6 +198,7 @@ void glDeleteTextures(GLsizei n,const GLuint* ids) {
     for(int i=0;i<n;++i) {
         auto* t=findTexture(ids[i]);
         if(!t) continue;
+        corners::forgetLightmap(t->light.data());
         if(t->device) release(t->device);
         for(auto& id:ctx.units) if(id==ids[i]) id=0;
         ctx.textures.erase(ids[i]);
@@ -223,10 +226,12 @@ void glTexImage2D(GLenum type,GLint level,GLint internal,GLsizei w,GLsizei h,GLi
         // texture is only needed for the first visible voxel draw.
         const size_t size=t->light.size()*sizeof(float);
         if(!std::memcmp(t->light.data(),data,size)) return;
+        corners::forgetLightmap(t->light.data());
         if(t->device) { release(t->device); t->device=0; }
         std::memcpy(t->light.data(),data,size);
         return;
     }
+    corners::forgetLightmap(t->light.data());
     if(t->device) release(t->device);
     const bool linear=t->linear, repeat=t->repeat;
     *t=Texture{};

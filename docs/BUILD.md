@@ -60,12 +60,16 @@ python3 -B tools/ps3/validation/test_grave_action.py
 python3 -B tools/ps3/validation/test_storage_wait.py
 python3 -B tools/ps3/validation/test_level_transition.py
 python3 -B tools/ps3/validation/test_magic_projectile.py
-for test in aoe combat_paths combat_sight dialogue enemy_bar_cache pool_packet skill_sheet; do
+for test in aoe combat_paths combat_sight dialogue enemy_bar_cache pool_packet skill_sheet visibility view_dither voxel_lighting world_basis; do
     python3 -B "tools/ps3/validation/test_${test}.py"
 done
 python3 -B platform/ps3/audio/tests/test_streaming.py
 g++ -std=c++17 -O2 -pthread tools/ps3/validation/check_live_memory.cpp -o /tmp/barony-check-live-memory
 /tmp/barony-check-live-memory
+g++ -std=c++17 -O2 -I. tools/ps3/validation/check_launch.cpp -o /tmp/barony-check-launch
+/tmp/barony-check-launch
+g++ -std=c++17 -O2 platform/ps3/simulation/tile_step_test.cpp -o /tmp/barony-check-tile
+/tmp/barony-check-tile
 python3 -B platform/ps3/metrics/test_death.py
 python3 -B platform/ps3/metrics/test_cadence.py
 ~~~
@@ -73,13 +77,25 @@ python3 -B platform/ps3/metrics/test_cadence.py
 With the PS3 toolchain installed, run the following checks for LAN and UPnP behavior, GPU command generation, visibility and save recovery. The network tests use simulated sockets and router responses.
 
 ~~~bash
+export PS3DEV=/opt/ps3dev PSL1GHT=/opt/ps3dev
 bash tools/ps3/validation/test-lan.sh out/ps3/test-lan
 bash platform/ps3/gpu/tests/build.sh out/ps3/test-gpu
 bash platform/ps3/render_tests/test.sh out/ps3/test-render
 bash tools/ps3/validation/test-storage.sh out/ps3/test-storage
 ~~~
 
-See [Preparing your own data](PLAY.md) to build the separate Python utility and check your local installation.
+## Game data for local builds
+
+If you're using an installed game package, follow the [Steam copy guide](PLAY.md#copy-the-game-files-from-steam). The package already provides the manifest.
+
+For a build from source, you can verify your own Steam files and generate a private manifest with Python 3.11 or newer. Set `BARONY_ROOT` to the directory containing `maps` and `sound`.
+
+~~~bash
+mkdir -p out/ps3
+python3 -B tools/ps3/verify_data.py --root "$BARONY_ROOT" --output out/ps3/data-check.json --manifest out/ps3/Barony.manifest
+~~~
+
+The standalone game looks for `USRDIR/Barony.manifest` first, then checks for a manifest inside the selected `BaronyData` folder. Keep the manifest, diagnostic report and game files local.
 
 ## Optional Windows reference build
 

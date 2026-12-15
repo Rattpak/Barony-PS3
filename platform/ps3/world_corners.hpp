@@ -24,6 +24,13 @@ inline unsigned bytes = 0;
 // originals. Keep the original plan quota available even for mixed VAOs.
 constexpr unsigned quadBudget = budget / 6 * 4;
 inline unsigned quadBytes = 0;
+inline unsigned contextEpoch = 1;
+// The GL bridge clears ownership before changing or freeing these texels.
+// A byte-identical lightmap upload can keep the cached interpolation.
+inline const float* sampledLightmap = nullptr;
+inline void forgetLightmap(const float* data) {
+    if (sampledLightmap == data) sampledLightmap = nullptr;
+}
 #ifdef BARONY_PS3_DEBUG_PROFILE
 inline bool enabled = true;
 #ifndef __PPU__
@@ -40,6 +47,8 @@ inline bool failAllocation = false;
 inline unsigned builds = 0;
 inline unsigned direct = 0;
 inline unsigned clipHits = 0;
+inline unsigned lightMisses = 0;
+inline unsigned reusedChunks = 0;
 inline unsigned depthVertices = 0;
 #else
 inline constexpr bool indexed = true;
@@ -56,6 +65,7 @@ class Plan {
     std::uint64_t uvVersion = 0, quadVersion = 0;
     bool plain = false, white = false;
     bool active = false, quadLayout = false, quadUV = false;
+    unsigned minX=0,minZ=0,maxX=0,maxZ=0;
 
     void reset() noexcept {
         if (refs) {
@@ -95,6 +105,8 @@ class Plan {
         constexpr unsigned stride = 3 * sizeof(float);
         constexpr float neutral[]{1,1,1};
         white = true;
+        minX=minZ=gridSide;
+        maxX=maxZ=0;
         constexpr unsigned binBits = 9;
         constexpr unsigned bins = 1u << binBits;
         static_assert(batch < bins && batch % 3 == 0);
@@ -122,19 +134,42 @@ class Plan {
                 float p[3];
                 std::memcpy(p, point, stride);
                 const float x = p[0]/32.f, z = p[2]/32.f;
-                if (x>0 && x<gridSide && z>0 && z<gridSide &&
-                    x==unsigned(x) && z==unsigned(z))
+                // Include the map origin, but keep negative zero and values
+                // that underflow on division out of the shared clip cache.
+                if (x>=0 && x<gridSide && z>=0 && z<gridSide &&
+                    !((xyz[0]|xyz[2])&0x80000000u) &&
+                    p[0]==32.f*unsigned(x) && p[2]==32.f*unsigned(z)) {
                     refs[i] = Ref((p[1]==-16.f ? lower : p[1]==16.f ? upper : grid)
                                   | unsigned(x) | (unsigned(z)<<gridBits));
+                    if(unsigned(x)<minX) minX=unsigned(x);
+                    if(unsigned(z)<minZ) minZ=unsigned(z);
+                    if(unsigned(x)>maxX) maxX=unsigned(x);
+                    if(unsigned(z)>maxZ) maxZ=unsigned(z);
+                } else maxX=gridSide;
             }
         }
     }
 public:
+    unsigned quadSlot=0;
     Plan() = default;
     Plan(const Plan&) = delete;
     Plan& operator=(const Plan&) = delete;
     ~Plan() { reset(); }
     bool allWhite() const noexcept { return white; }
+    // A grid corner samples the texels on either side. Include the
+    // one-texel border, clamped in exactly the same way as lighting().
+    bool lightBounds(unsigned w,unsigned h,unsigned& x,unsigned& z,unsigned& dx,unsigned& dz) const {
+        if(maxX>=gridSide || maxX>w || maxZ>h || maxX-minX>4 || maxZ-minZ>4) return false;
+        x=minX ? minX-1 : 0;
+        z=minZ ? minZ-1 : 0;
+        dx=maxX+(maxX<w)-x;
+        dz=maxZ+(maxZ<h)-z;
+        // The clamped scalar path still multiplies the second texel
+        // by zero when the entire wall lies on the outer map edge.
+        if(!maxX && w>1) dx=2;
+        if(!maxZ && h>1) dz=2;
+        return true;
+    }
 
     // Position and color equality were verified when get built this plan.
     // UV uploads have their own lifetime, independent of the animation test.

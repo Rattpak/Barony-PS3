@@ -17,6 +17,9 @@
 #include "light.hpp"
 #include "monster.hpp"
 #include "interface/consolecommand.hpp"
+#ifdef BARONY_PS3
+#include "platform/ps3/view_dither.hpp"
+#endif
 #ifdef BARONY_PS3_POOL_STATS
 #include "engine/live_memory.hpp"
 #endif
@@ -109,7 +112,11 @@ public:
         Uint32 lastUpdateTick = 0;
         static constexpr int MAX = 10;
     };
+#ifdef BARONY_PS3
+    barony::render::ViewDither<view_t, Dither> dithering;
+#else
     std::unordered_map<view_t*, Dither> dithering;
+#endif
 	vec4_t lightBonus;
 
 #ifdef USE_FMOD

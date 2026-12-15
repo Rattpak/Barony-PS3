@@ -186,6 +186,7 @@ PHYSFS_EnumerateCallbackResult __PHYSFS_platformEnumerate(const char* path,
     if (type == BARONY_MISSING || type == BARONY_FILE)
         BAIL(PHYSFS_ERR_NOT_FOUND, PHYSFS_ENUM_ERROR);
     if (type == BARONY_DIRECTORY) path = resolved;
+    const size_t prefix = type == BARONY_DIRECTORY ? strlen(resolved) : 0;
 #endif
     if (!checked(sysLv2FsOpenDir(path,&fd))) return PHYSFS_ENUM_ERROR;
     while (result==PHYSFS_ENUM_OK) {
@@ -198,6 +199,17 @@ PHYSFS_EnumerateCallbackResult __PHYSFS_platformEnumerate(const char* path,
         if (!n) break;
         entry.d_name[entry.d_namlen] = 0;
         if (!strcmp(entry.d_name,".") || !strcmp(entry.d_name,"..")) continue;
+#ifdef BARONY_PS3_CONTENT_INDEX
+        /* Unfiltered Steam folders may include desktop caches and scores.
+         * Enumerate only the same content visible to stat and openStream. */
+        if (type == BARONY_DIRECTORY) {
+            const size_t length = entry.d_namlen;
+            if (prefix + length + 2 > sizeof(resolved)) continue;
+            resolved[prefix] = '/';
+            memcpy(resolved + prefix + 1, entry.d_name, length + 1);
+            if (barony_lookup(resolved, NULL, 0, NULL) == BARONY_MISSING) continue;
+        }
+#endif
         result=callback(data,orig,entry.d_name);
         if (result==PHYSFS_ENUM_ERROR) PHYSFS_setErrorCode(PHYSFS_ERR_APP_CALLBACK);
     }

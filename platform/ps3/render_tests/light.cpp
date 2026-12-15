@@ -1,5 +1,6 @@
 // Exercise both branches of the game code on deterministic tile maps.
 #include "../light_falloff.hpp"
+#include "../torch_rays.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -57,8 +58,12 @@ static void invoke(Fn fn, const Source& s, int x, int y, int index) {
     fn(index, x, y, s.radius, s.r, s.g, s.b, s.a, s.exponent);
 }
 static int checked = 0;
-static void compare(Source s, int x, int y, int index, int density) {
+static void compare(Source s, int x, int y, int index, int density, int blocker = -1) {
     const int count = (s.radius * 2 + 1) * (s.radius * 2 + 1);
+    auto prepare = [&] {
+        reset(density);
+        if (blocker >= 0) map.tiles[MAPLAYERS * blocker + OBSTACLELAYER] = 11;
+    };
     auto remove = [&](void (*destroy)(void*)) {
         // The fixture's normal light is static. Give the real destructor
         // a private copy of the contribution grid and its own light.
@@ -73,13 +78,13 @@ static void compare(Source s, int x, int y, int index, int density) {
         }
         destroy(light);
     };
-    reset(density);
+    prepare();
     invoke(s.shadows ? desktop::lightSphereShadow : desktop::lightSphere, s, x, y, index);
     std::vector<vec4_t> expected(tile, tile + count);
     const auto layers = lightmaps;
     remove(desktop::lightDeconstructor);
     const auto removed = lightmaps;
-    reset(density);
+    prepare();
     invoke(s.shadows ? console::lightSphereShadow : console::lightSphere, s, x, y, index);
     for (int c = -1; c <= MAXPLAYERS; ++c) {
         const auto* a = c < 0 ? expected.data() : layers[c].data();
@@ -132,6 +137,17 @@ static void benchmark(const std::vector<Source>& lights, int density) {
 }
 
 int main(int argc, char**) {
+    // Each of the 169 candidate blockers against every origin. Include
+    // zero falloff at the outer edge so a missed +0 changes a -0 layer.
+    const Source torch{6, 1.f, 0.7f, 0.5f, 0.f, 0.5f, 1};
+    for (int x = 12; x <= 24; ++x) for (int y = 11; y <= 23; ++y) {
+        compare(torch, 18, 17, 0, 0, x * Height + y);
+    }
+    for (int x : {4, 5, 6, Width - 6, Width - 5}) {
+        for (int y : {4, 5, 6, Height - 6, Height - 5}) {
+            for (int density : {0, 9, 19, 70}) compare(torch, x, y, 3, density);
+        }
+    }
     // Cover every shared row, the first radius outside the table and
     // adjacent modded exponents. Repeat accesses to exercise both caches.
     for (int r = 1; r <= 10; ++r) {

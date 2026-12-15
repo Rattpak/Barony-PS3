@@ -2,6 +2,8 @@
 import argparse
 import csv
 import json
+import re
+from statistics import median
 import sys
 from pathlib import Path
 
@@ -12,10 +14,40 @@ ROOMS = ("Pillar room", "West hall", "East pillars", "East hall",
          "South bridge", "NW corridor", "SW chamber")
 
 
-def read(path):
+RENDER = re.compile(
+    r"BNY_RENDER f=(\d+) entities=(\d+) vox=(\d+),(\d+) sprites=(\d+),(\d+) "
+    r"matrix=(\d+) light=(\d+) submit=(\d+) cull=(\d+) world=(\d+) quads=(\d+),(\d+)")
+PHASES = ("entities_us", "voxel_calls", "voxel_us", "sprite_calls", "sprite_us",
+          "matrix_us", "light_us", "submit_us", "cull_us", "world_us",
+          "quad_batches", "quad_upload_us")
+
+
+def render_samples(lines):
+    samples = {}
+    for line in lines:
+        if line.startswith("BNY_RENDER "):
+            event = RENDER.fullmatch(line)
+            require(event is not None, "invalid renderer sample")
+            frame, *values = map(int, event.groups())
+            require(frame > 0 and frame not in samples, "invalid renderer frame")
+            samples[frame] = values
+    return samples
+
+
+def render_window(samples, start, end):
+    # profileFrame increments before printing. Replay offsets are zero-based.
+    # Inclusive timers overlap. Never sum them or treat missing samples as 0 us.
+    rows = [row for f, row in samples.items() if start < f <= end]
+    return dict(render_samples=len(rows), **{
+        "median_" + key: median(row[i] for row in rows) if rows else None
+        for i, key in enumerate(PHASES)})
+
+
+def read(path, render=False):
     identity = json.loads((path / "build.json").read_text(encoding="utf-8-sig"))
     lines = (path / "tty.log").read_text(encoding="utf-8-sig", errors="replace").splitlines()
     head, frames, _ = decode(lines, identity)
+    samples = render_samples(lines) if render else {}
     probe = (path / "labyrinth-probe.txt").read_text().strip()
     east = probe == "east -1 -1 0 0 0"
     expected, minimum_us = (4, 6000000) if east else (21, 1600000)
@@ -52,6 +84,8 @@ def read(path):
                            over20ms=sum(t > 20000 for t in times),
                            triangles=int(v["tri"]), draws=int(v["draws"]),
                            wait_ms=int(v["wait_us"])/1000))
+        if render:
+            groups[-1].update(render_window(samples, start, previous))
     require(len(groups) == expected, "incomplete route")
     return head, groups
 
@@ -60,8 +94,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("paths", nargs="+", type=Path)
     p.add_argument("--csv", type=Path)
+    p.add_argument("--render", action="store_true",
+                   help="include sampled PPU medians in CSV (inclusive timers overlap)")
     args = p.parse_args()
-    runs = [read(path) for path in args.paths]
+    if args.render and not args.csv:
+        p.error("--render needs --csv")
+    runs = [read(path, args.render) for path in args.paths]
     base, views = runs[0]
     for head, rows in runs:
         require(len(rows) == len(views), "compare only runs of the same route")

@@ -53,6 +53,7 @@
 #ifdef BARONY_PS3
 #include "ui/Button.hpp"
 #include "platform/ps3/game.hpp"
+#include "platform/ps3/simulation/tile_step.hpp"
 #include "platform/ps3/audio/mixer.hpp"
 #include "platform/ps3/spu/visibility.hpp"
 #ifdef BARONY_PS3_DEVTOOL
@@ -1812,6 +1813,8 @@ void gameLogic(void)
 					__builtin_prefetch(&upcoming->behavior);
 					__builtin_prefetch(&upcoming->ranbehavior);
 					__builtin_prefetch(&upcoming->x);
+					__builtin_prefetch(&upcoming->lerpCurrentState);
+					__builtin_prefetch(&upcoming->bNeedsRenderPositionInit);
 				}
 #endif
 				if ( entity && !entity->ranbehavior )
@@ -1838,22 +1841,26 @@ void gameLogic(void)
 							TimerExperiments::updateEntityInterpolationPosition(entity);
 							continue;
 						}
-						int ox = -1;
-						int oy = -1;
 #ifdef BARONY_PS3
+						const barony::simulation::TileStep before{entity->x, entity->y};
 						// Skip per-entity gettimeofday calls when the monster profiler is off.
 						using EntityClock = std::chrono::high_resolution_clock;
 						const auto t = debugMonsterTimer ? EntityClock::now() : EntityClock::time_point{};
 						const bool flameExpires = entity->behavior == &actFlame && entity->skill[0] == 1
 							&& !gameloopFreezeEntities && !entitiesdeleted.first;
 #else
+						int ox = -1;
+						int oy = -1;
 						auto t = std::chrono::high_resolution_clock::now();
 #endif
 
-						if ( !gamePaused || (multiplayer && !client_disconnected[0]) )
+						const bool runBehavior = !gamePaused || (multiplayer && !client_disconnected[0]);
+						if ( runBehavior )
 						{
+#ifndef BARONY_PS3
 							ox = static_cast<int>(entity->x) >> 4;
 							oy = static_cast<int>(entity->y) >> 4;
+#endif
 							if ( !entity->myTileListNode )
 							{
 								TileEntityList.addEntity(*entity);
@@ -1873,6 +1880,21 @@ void gameLogic(void)
 #endif
 							(*entity->behavior)(entity);
 						}
+						// Only call for a surviving entity. A callback can also add or
+						// remove its tile-list node, so inspect the node after it returns.
+						const auto finishBehavior = [&]() {
+#ifdef BARONY_PS3
+							if ( runBehavior && entity->myTileListNode && before.crossed(entity->x, entity->y) )
+#else
+							if ( ox != -1 && oy != -1 && (ox != (static_cast<int>(entity->x) >> 4)
+								|| oy != (static_cast<int>(entity->y) >> 4)) )
+#endif
+							{
+								TileEntityList.updateEntity(*entity);
+							}
+							TimerExperiments::updateEntityInterpolationPosition(entity);
+							entity->ranbehavior = true;
+						};
 						if ( entitiesdeleted.first != nullptr )
 						{
 							entitydeletedself = false;
@@ -1887,18 +1909,7 @@ void gameLogic(void)
 							}
 							if ( entitydeletedself == false )
 							{
-								if ( ox != -1 && oy != -1 )
-								{
-									if ( ox != static_cast<int>(entity->x) >> 4
-										|| oy != static_cast<int>(entity->y) >> 4 )
-									{
-										// if entity moved into a new tile, update it's tile position in global tile list.
-										TileEntityList.updateEntity(*entity);
-									}
-								}
-								TimerExperiments::updateEntityInterpolationPosition(entity);
-
-								entity->ranbehavior = true;
+								finishBehavior();
 							}
 #ifdef BARONY_PS3
 							// nextnode was saved before the callback. It can only
@@ -1920,18 +1931,7 @@ void gameLogic(void)
 						}
 						else
 						{
-							if ( ox != -1 && oy != -1 )
-							{
-								if ( ox != static_cast<int>(entity->x) >> 4
-									|| oy != static_cast<int>(entity->y) >> 4 )
-								{
-									// if entity moved into a new tile, update it's tile position in global tile list.
-									TileEntityList.updateEntity(*entity);
-								}
-							}
-							TimerExperiments::updateEntityInterpolationPosition(entity);
-
-							entity->ranbehavior = true;
+							finishBehavior();
 							nextnode = node->next;
 							if ( debugMonsterTimer )
 							{

@@ -35,6 +35,9 @@
 #if defined(NDEBUG) || defined(BARONY_PS3_STORAGE_PROBE) || defined(BARONY_NATIVE_GAME)
 #include "storage/profile.hpp"
 #endif
+#ifdef NDEBUG
+#include "content/launch.hpp"
+#endif
 #ifdef BARONY_NATIVE_GAME
 #include "storage/native_game.hpp"
 #include "storage/startup.hpp"
@@ -274,6 +277,10 @@ static bool permitDevelopmentRoot() {
 }
 #endif
 #ifdef NDEBUG
+static bool titleAllowed=false;
+static content::File openInput(const std::string& path) {
+    return content::File(std::fopen(path.c_str(),"rb"));
+}
 static void selectDataRoot() {
     // Never follow an arbitrary path returned by the host. The only title
     // fallback is the content directory of this installed application.
@@ -281,19 +288,13 @@ static void selectDataRoot() {
     sysGameContentSize size{};
     char name[128]{},base[256]{},usrdir[256]{};
     const bool loaded=prepareGameModule();
-    const bool allowed=loaded && sysGameBootCheck(&type,&attrs,&size,name)==0 &&
+    titleAllowed=loaded && sysGameBootCheck(&type,&attrs,&size,name)==0 &&
         sysGameContentPermit(base,usrdir)==0 &&
         !std::strcmp(base,"/dev_hdd0/game/BNYPS3001") &&
         !std::strcmp(usrdir,"/dev_hdd0/game/BNYPS3001/USRDIR");
-    content::standaloneRoot=content::usbRoot;
-    if(loaded && !readData("Barony.manifest") && content::permitGameData()) {
-        content::standaloneRoot=content::dataRoot;
-        if(!readData("Barony.manifest")) content::standaloneRoot=content::usbRoot;
-    }
-    if(allowed && !readData("Barony.manifest")) {
-        content::standaloneRoot=content::titleRoot;
-        if(!readData("Barony.manifest")) content::standaloneRoot=content::usbRoot;
-    }
+    content::standaloneRoot=content::selectRoot(titleAllowed,[loaded] {
+        return loaded && content::permitGameData() ? content::dataRoot : nullptr;
+    },openInput);
 }
 #endif
 #if defined(BARONY_DEBUG_HDD) && defined(BARONY_VALIDATOR)
@@ -356,6 +357,13 @@ static bool prepareContent(bool validate,content::Result& result) {
     if(!root.configure(BASE_DATA_DIR,result.error)) return false;
 #if defined(BARONY_PS3_DEBUG_PROFILE) && !defined(BARONY_DEBUG_HDD)
     content::File manifest(std::fopen("/app_home/Barony.manifest","rb"));
+#elif defined(NDEBUG)
+    auto manifest=content::openIndex(titleAllowed,BASE_DATA_DIR,openInput);
+    if(!manifest) { result.error="REINSTALL THE BARONY PKG"; return false; }
+    if(const auto* name=content::missingInput(BASE_DATA_DIR,openInput)) {
+        result.error=std::string("CHECK COPY   ")+name;
+        return false;
+    }
 #else
     auto manifest=readData("Barony.manifest");
 #endif
@@ -532,7 +540,7 @@ int run(int argc,char** argv) {
             for(char* c=reason;*c;++c) if(*c=='"' || *c=='\\' || *c<' ') *c='?';
             milestone("contentError",false,reason);
             reason[(gpu::width()>=1280)?64:46]=0;
-            dataScreen("BARONY   CHECK GAME DATA",reason);
+            dataScreen(found?"BARONY   CHECK GAME DATA":"COPY STEAM GAME DATA TO",reason);
             for(int i=0;i<600 && !quit;++i){sysUtilCheckCallback();sysUsleep(16667);}
         }
 #ifdef BARONY_PS3_DEVTOOL

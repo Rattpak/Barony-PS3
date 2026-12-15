@@ -12,13 +12,11 @@ struct Chunk {
         attr(2,3,colors);
     }
 };
-#define BARONY_PS3
 #pragma GCC diagnostic push
 // The upstream builder computes lavaTexture twice without reading it.
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 #include "world_chunk.inc"
 #pragma GCC diagnostic pop
-#undef BARONY_PS3
 
 void worldCorners() {
     namespace atlas=ps3::tiles;
@@ -31,7 +29,7 @@ void worldCorners() {
     const float dims[]{40,40};
     glUniform2fv(p.uniform("uMapDims"),1,dims);
     color(p,"uLightFactor",{.5f,1,.89f,1});
-    texture(1);
+    const auto originalLight=texture(1);
     float light[40*40*4];
     for(int i=0;i<40*40*4;++i) light[i]=((i*31)%131)/100.f;
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA32F,40,40,0,GL_RGBA,GL_FLOAT,light);
@@ -127,6 +125,56 @@ void worldCorners() {
                          times[0][frames/2],times[1][frames/2],times[2][frames/2]);
         }
     }
+    // Reuse the whole packed vertex stream only when the camera, chunk
+    // and every sampled light texel still match, including border texels.
+    {
+        auto& c=chunks[44];
+        CHECK(c.indices>=48 && c.indices<=384);
+        glBindVertexArray(c.vao);
+        auto verify=[&](bool hit) {
+            record::draws.clear();
+            barony::scene_check::reference=true;
+            submit(c.indices);
+            const auto expected=record::draws;
+            record::draws.clear();
+            barony::scene_check::reference=false;
+            cache::reusedChunks=0;
+            submit(c.indices);
+            compare(expected,record::draws);
+            CHECK(cache::reusedChunks==unsigned(hit));
+        };
+        matrix(p,"uView",identity);
+        verify(false); verify(false); verify(true);
+        auto change=[&](unsigned x,unsigned y) {
+            light[4*(y*40+x)]+=1;
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D,originalLight);
+            glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA32F,40,40,0,GL_RGBA,GL_FLOAT,light);
+            glActiveTexture(GL_TEXTURE0);
+        };
+        change(0,0); verify(true);
+        change(16,17); verify(false); verify(true);
+        change(20,20); verify(false); verify(true);
+        color(p,"uLightFactor",{.5f,-0.f,.89f,1}); verify(false); verify(true);
+        color(p,"uLightFactor",{.5f,1,.89f,1}); verify(false);
+        auto shifted=identity;
+        shifted[12]=.03125f;
+        matrix(p,"uView",shifted);
+        verify(false); verify(false); verify(true);
+        std::fprintf(stderr,"PASS world quad reuse, movement and live lightmap borders\n");
+    }
+    // At the clamped low edge the scalar path reads the second row
+    // and column even though their weights are zero.
+    {
+        cache::Plan plan;
+        float points[18]{},colors[18]{};
+        const auto* data=reinterpret_cast<const unsigned char*>(points);
+        const auto* rgb=reinterpret_cast<const unsigned char*>(colors);
+        unsigned x,z,dx,dz;
+        CHECK(plan.get(6,data,1,rgb,2));
+        CHECK(plan.lightBounds(40,40,x,z,dx,dz) && !x && !z && dx==2 && dz==2);
+        CHECK(plan.lightBounds(1,1,x,z,dx,dz) && !x && !z && dx==1 && dz==1);
+    }
     // Compare both passes with the reference, including changed matrices,
     // positions crossing the eye plane and collisions in the clip cache.
     {
@@ -194,6 +242,73 @@ void worldCorners() {
         }
         glDeleteVertexArrays(1,&id);
         glDisable(GL_DEPTH_TEST);
+    }
+    // Opposite edges clamp to different texels. Both heights at the
+    // origin share a light sample but never share a clip with -0.
+    {
+        const auto id=mesh({0,16,0,0,-16,0,1280,16,0,
+                            0,16,1280,1280,16,1280,-0.f,16,0},
+                           {0,0,0,1,1,0,0,1,1,1,1,0});
+        attr(2,3,std::vector<float>(18,1));
+        record::draws.clear();
+        barony::scene_check::reference=true;
+        submit(6);
+        const auto original=record::draws;
+        record::draws.clear();
+        barony::scene_check::reference=false;
+        cache::direct=0;
+        submit(6);
+        CHECK(cache::direct==5);
+        compare(original,record::draws);
+        glDeleteVertexArrays(1,&id);
+    }
+    // Separate VAOs, heights and colors can reuse the same four samples.
+    // Compare the actual output for every hit and invalidation.
+    {
+        const auto floor=mesh({32,-16,32,64,-16,32,64,-16,64,32,-16,32,64,-16,64,32,-16,64});
+        attr(2,3,std::vector<float>(18,1));
+        const auto ceiling=mesh({32,16,32,64,16,32,64,16,64,32,16,32,64,16,64,32,16,64});
+        attr(2,3,std::vector<float>(18,.375f));
+        auto verify=[&](GLuint vao,unsigned misses) {
+            glBindVertexArray(vao);
+            cache::lightMisses=0;
+            record::draws.clear();
+            barony::scene_check::reference=true;
+            submit();
+            const auto baseline=record::draws;
+            record::draws.clear();
+            barony::scene_check::reference=false;
+            submit();
+            CHECK(cache::lightMisses==misses);
+            compare(baseline,record::draws);
+        };
+        auto upload=[&] {
+            glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA32F,40,40,0,GL_RGBA,GL_FLOAT,light);
+        };
+        const auto other=texture(1);
+        upload(); verify(floor,4);
+        verify(ceiling,0);
+        upload(); verify(floor,0);
+        light[4*(40+1)+1]+=1;
+        upload(); verify(ceiling,4);
+        verify(floor,0);
+        color(p,"uLightColor",{0,.1f,0,0}); verify(ceiling,4);
+        color(p,"uLightFactor",{.5f,0,.89f,1}); verify(floor,4);
+        color(p,"uLightFactor",{.5f,-0.f,.89f,1}); verify(floor,4);
+        color(p,"uLightColor",{0,0,0,0});
+        color(p,"uLightFactor",{.5f,1,.89f,1});
+        verify(floor,4);
+        glBindTexture(GL_TEXTURE_2D,originalLight); verify(floor,4);
+        glBindTexture(GL_TEXTURE_2D,other); verify(ceiling,4);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA32F,40,40,0,GL_RGBA,GL_FLOAT,nullptr);
+        verify(floor,4);
+        glDeleteTextures(1,&other);
+        CHECK(!cache::sampledLightmap);
+        glBindTexture(GL_TEXTURE_2D,originalLight); verify(ceiling,4);
+        glActiveTexture(GL_TEXTURE0);
+        glDeleteVertexArrays(1,&floor);
+        glDeleteVertexArrays(1,&ceiling);
+        std::fprintf(stderr,"PASS world light reuse across VAOs, uploads, uniforms and replacement\n");
     }
     // A single differing component at the end of a second batch rules
     // out sharing, even if only a UV buffer was replaced.
@@ -309,9 +424,8 @@ void worldCorners() {
     attr(1,2,uv);
     verify();
     CHECK(cache::builds==builds+3);
-    // The grid cache must expire on each draw, even when the plan and
-    // VAO stay the same. Verify changed factors, nonmatching texture
-    // dimensions, colliding grid keys, edge and fractional coordinates.
+    // Check changed factors with the same plan and VAO, nonmatching
+    // texture dimensions, grid collisions, edges and fractional positions.
     color(p,"uLightFactor",{.75f,.24f,1.2f,.8f});
     color(p,"uLightColor",{.13f,0,.33f,.2f});
     verify();

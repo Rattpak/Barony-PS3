@@ -26,6 +26,7 @@
 #ifdef BARONY_PS3
 #include "platform/ps3/tiles/surface.hpp"
 #include "platform/ps3/metrics/scene_check.hpp"
+#include "platform/ps3/metrics/render_cost.hpp"
 #include "platform/ps3/world_cover.hpp"
 #include "platform/ps3/spu/visibility.hpp"
 #include "platform/ps3/draw_backend.hpp"
@@ -881,9 +882,44 @@ static ConsoleVariable<Vector4> cvar_color_force_shield("/color_force_shield", V
 static ConsoleVariable<Vector4> cvar_color_reflector_shield("/color_reflector_shield", Vector4{ 0.8, 0.8, 0.0, 0.f });
 #endif
 
+#ifdef BARONY_PS3
+// The two non-bright voxel programs receive all five light uniforms here.
+// Consecutive scenery draws usually differ only in their model matrices.
+// Compare the actual floats (including signed zeros) after applying effects.
+struct VoxelLighting {
+    bool valid = false;
+    float vectors[barony::render::Count][4];
+    float matrix[16];
+
+    template<size_t N>
+    bool unchanged(float (&last)[N], const float* value) {
+        if (valid && !std::memcmp(last, value, sizeof last)) return true;
+        std::memcpy(last, value, sizeof last);
+        return false;
+    }
+};
+static VoxelLighting voxelLighting[2];
+#endif
+
 static void uploadLightUniforms(view_t* camera, Shader& shader, Entity* entity, int mode, bool remap) {
+#ifdef BARONY_PS3
+    BNY_RENDER_TIMER(Light);
+    auto* previous = &shader == &voxelShader ? &voxelLighting[0] :
+        &shader == &voxelDitheredShader ? &voxelLighting[1] : nullptr;
+    if (previous && (mode != REALCOLORS || !remap || barony::scene_check::reference)) {
+        previous->valid = false;
+        previous = nullptr;
+    }
+#endif
+    const auto upload4 = [&](GLint location, const float* value) {
+#ifdef BARONY_PS3
+        if (previous && unsigned(location) < barony::render::Count &&
+            previous->unchanged(previous->vectors[location], value)) return;
+#endif
+        GL_CHECK_ERR(glUniform4fv(location, 1, value));
+    };
     const float cameraPos[4] = {(float)camera->x * 32.f, -(float)camera->z, (float)camera->y * 32.f, 1.f};
-    GL_CHECK_ERR(glUniform4fv(shader.uniform("uCameraPos"), 1, cameraPos));
+    upload4(shader.uniform("uCameraPos"), cameraPos);
     if (mode == REALCOLORS) {
         if (remap) {
             bool doGrayScale = false;
@@ -979,7 +1015,12 @@ static void uploadLightUniforms(view_t* camera, Shader& shader, Entity* entity, 
                 HSVtoRGB(&remap.z, &hsv); // blue
             }
 #endif
-            GL_CHECK_ERR(glUniformMatrix4fv(shader.uniform("uColorRemap"), 1, false, (float*)&remap));
+#ifdef BARONY_PS3
+            if (!previous || !previous->unchanged(previous->matrix, (float*)&remap))
+#endif
+            {
+                GL_CHECK_ERR(glUniformMatrix4fv(shader.uniform("uColorRemap"), 1, false, (float*)&remap));
+            }
         }
 
         int player = -1;
@@ -1008,7 +1049,7 @@ static void uploadLightUniforms(view_t* camera, Shader& shader, Entity* entity, 
 #endif
         if ( telepathy ) {
             const GLfloat factor[4] = { 1.f, 1.f, 1.f, 1.f, };
-            GL_CHECK_ERR(glUniform4fv(shader.uniform("uLightFactor"), 1, factor));
+            upload4(shader.uniform("uLightFactor"), factor);
 
             Vector4 defaultLight{ 0.1f, 0.1f, 0.25f, 1.f };
 #ifndef EDITOR
@@ -1017,7 +1058,7 @@ static void uploadLightUniforms(view_t* camera, Shader& shader, Entity* entity, 
 #else
             const auto& light = defaultLight;
 #endif
-            GL_CHECK_ERR(glUniform4fv(shader.uniform("uLightColor"), 1, (float*)&light));
+            upload4(shader.uniform("uLightColor"), (float*)&light);
         } else {
             const GLfloat light[4] = {
                 (float)getLightAtModifier,
@@ -1025,8 +1066,8 @@ static void uploadLightUniforms(view_t* camera, Shader& shader, Entity* entity, 
                 (float)getLightAtModifier,
                 1.f,
             };
-            GL_CHECK_ERR(glUniform4fv(shader.uniform("uLightFactor"), 1, light));
-            GL_CHECK_ERR(glUniform4fv(shader.uniform("uLightColor"), 1, (float*)&entity->lightBonus));
+            upload4(shader.uniform("uLightFactor"), light);
+            upload4(shader.uniform("uLightColor"), (float*)&entity->lightBonus);
         }
 
         // highlighting
@@ -1063,11 +1104,14 @@ static void uploadLightUniforms(view_t* camera, Shader& shader, Entity* entity, 
                 (highlight - .5f) * .05f,
                 (highlight - .5f) * .05f,
                 0.f };
-            GL_CHECK_ERR(glUniform4fv(shader.uniform("uColorAdd"), 1, add));
+            upload4(shader.uniform("uColorAdd"), add);
         } else {
             constexpr GLfloat add[4] = { 0.f, 0.f, 0.f, 0.f };
-            GL_CHECK_ERR(glUniform4fv(shader.uniform("uColorAdd"), 1, add));
+            upload4(shader.uniform("uColorAdd"), add);
         }
+#ifdef BARONY_PS3
+        if (previous) previous->valid = true;
+#endif
     } else {
         if (remap) {
             mat4x4_t empty(0.f);
@@ -1245,6 +1289,9 @@ void glBeginCamera(view_t* camera, bool useHDR, map_t& map)
 #endif
 
 	// upload uniforms
+#ifdef BARONY_PS3
+    for (auto& light : voxelLighting) light.valid = false;
+#endif
     uploadUniforms(voxelShader, (float*)&proj, (float*)&view, (float*)&mapDims);
     uploadUniforms(voxelBrightShader, (float*)&proj, (float*)&view, nullptr);
     uploadUniforms(voxelDitheredShader, (float*)&proj, (float*)&view, (float*)&mapDims);
@@ -1429,6 +1476,40 @@ struct SceneryMatrix {
     }
 };
 
+// A translated identity has the same first three columns at every position.
+// rotate_mat leaves the translation untouched. Cache those columns before
+// applying the entity's focal offset and scale, preserving even signed zeros.
+template<bool billboard>
+void rotateWorldBasis(mat4x4_t& t, float yaw, float pitch = 0.f, float roll = 0.f) {
+    struct Basis {
+        float angles[3];
+        bool valid;
+        vec4_t x, y, z;
+    };
+    static Basis cache[billboard ? 1 : 16]{};
+    unsigned slot = 0;
+    if constexpr (!billboard) {
+        uint32_t bits;
+        std::memcpy(&bits, &yaw, sizeof bits);
+        slot = ((bits >> 16) ^ (bits >> 20) ^ (bits >> 24)) & 15;
+    }
+    auto& basis = cache[slot];
+    const float angles[] = {yaw, pitch, roll};
+    if (basis.valid && !std::memcmp(basis.angles, angles, sizeof angles)) {
+        t.x = basis.x;
+        t.y = basis.y;
+        t.z = basis.z;
+        return;
+    }
+    mat4x4_t m, i;
+    (void)rotate_mat(&m, &t, yaw, &i.y); t = m;
+    if constexpr (!billboard) {
+        (void)rotate_mat(&m, &t, pitch, &i.z); t = m;
+        (void)rotate_mat(&m, &t, roll, &i.x); t = m;
+    }
+    basis = {{yaw, pitch, roll}, true, t.x, t.y, t.z};
+}
+
 // Reject whole chunks before CPU lighting and UV conversion. The four
 // side planes use the actual per-player projection, including split screen.
 // Keep the complete height of floor, wall and ceiling extrusions.
@@ -1448,6 +1529,9 @@ bool chunkOutside(const mat4x4_t& m, const Chunk& c) {
 #endif
 
 void glDrawVoxel(view_t* camera, Entity* entity, int mode) {
+#ifdef BARONY_PS3
+    BNY_RENDER_TIMER(Voxel);
+#endif
 	if (!camera || !entity) {
 		return;
 	}
@@ -1538,6 +1622,7 @@ void glDrawVoxel(view_t* camera, Entity* entity, int mode) {
     
     // model matrix
 #ifdef BARONY_PS3
+    BNY_RENDER_TIMER(Matrix);
     static SceneryMatrix matrices[512];
     auto* cached = !barony::scene_check::reference && unsigned(modelindex) - 1215u < 6u &&
         !entity->flags[OVERDRAW] ? &matrices[entity->getUID() & 511u] : nullptr;
@@ -1572,9 +1657,16 @@ void glDrawVoxel(view_t* camera, Entity* entity, int mode) {
         rotx = entity->roll * 180.0 / PI; // roll
         roty = 360.0 - entity->yaw * 180.0 / PI; // yaw
         rotz = 360.0 - entity->pitch * 180.0 / PI; // pitch
-        (void)rotate_mat(&m, &t, roty, &i.y); t = m; // yaw
-        (void)rotate_mat(&m, &t, rotz, &i.z); t = m; // pitch
-        (void)rotate_mat(&m, &t, rotx, &i.x); t = m; // roll
+#ifdef BARONY_PS3
+        if (!changedDepthRange && entity->behavior != &actMagicRangefinder && !barony::scene_check::reference) {
+            rotateWorldBasis<false>(t, roty, rotz, rotx);
+        } else
+#endif
+        {
+            (void)rotate_mat(&m, &t, roty, &i.y); t = m; // yaw
+            (void)rotate_mat(&m, &t, rotz, &i.z); t = m; // pitch
+            (void)rotate_mat(&m, &t, rotx, &i.x); t = m; // roll
+        }
     }
 
     v = vec4(entity->focalx * 2.f, -entity->focalz * 2.f, entity->focaly * 2.f, 0.f);
@@ -1584,6 +1676,7 @@ void glDrawVoxel(view_t* camera, Entity* entity, int mode) {
 #ifdef BARONY_PS3
     if (cached) { cached->m = m; cached->valid = true; }
     }
+    BNY_RENDER_END(Matrix);
 #endif
     GL_CHECK_ERR(glUniformMatrix4fv(shader.uniform("uModel"), 1, false, (float*)&m)); // model matrix
     
@@ -1666,7 +1759,9 @@ void glDrawVoxel(view_t* camera, Entity* entity, int mode) {
 #endif
     
 #ifdef VERTEX_ARRAYS_ENABLED
+#ifndef BARONY_PS3
     GL_CHECK_ERR(glBindVertexArray(polymodels[modelindex].vao));
+#endif
 #else
     GL_CHECK_ERR(glDisableVertexAttribArray(0));
     GL_CHECK_ERR(glDisableVertexAttribArray(1));
@@ -2131,6 +2226,9 @@ static ConsoleVariable<GLfloat> cvar_dmgSpriteDepthRange("/dmg_sprite_depth_rang
 
 void glDrawSprite(view_t* camera, Entity* entity, int mode)
 {
+#ifdef BARONY_PS3
+    BNY_RENDER_TIMER(Sprite);
+#endif
     // bind texture
     SDL_Surface* sprite;
     if (entity->sprite >= 0 && entity->sprite < numsprites) {
@@ -2226,6 +2324,12 @@ void glDrawSprite(view_t* camera, Entity* entity, int mode)
         (void)rotate_mat(&m, &t, rotz, &i.z); t = m; // pitch
         (void)rotate_mat(&m, &t, rotx, &i.x); t = m; // roll
     }
+#ifdef BARONY_PS3
+    else if (!entity->flags[OVERDRAW] && !transparentDisableDepthBuffer && !barony::scene_check::reference)
+    {
+        rotateWorldBasis<true>(t, -90.f - camera->ang * (180.f / PI));
+    }
+#endif
     else
     {
         // billboard
@@ -2549,6 +2653,10 @@ void glDrawWorld(view_t* camera, int mode)
 {
 #ifdef BARONY_PS3
     barony::render::cover::world.reset();
+    // createChunks emits 4x4 chunks in x-major order. Appending a custom
+    // test chunk invalidates the count and selects the tile scan instead.
+    const auto* visibleChunks = barony::spu::takeChunkMask(map, *camera, chunks.size());
+    if (barony::scene_check::reference) visibleChunks = nullptr;
 #endif
 #ifndef EDITOR
     static ConsoleVariable<bool> cvar_skipDrawWorld("/skipdrawworld", false);
@@ -2587,30 +2695,28 @@ void glDrawWorld(view_t* camera, int mode)
     const bool ditheringDisabled = ticks - ditherDisabledTime < TICKS_PER_SECOND;
     
     // update chunk dithering & mark chunks for rebuilding
+    const auto visible = [&](int index) {
+#ifdef BARONY_PS3
+        if (visibleChunks) return visibleChunks[index] != 0;
+#endif
+        const auto& chunk = chunks[index];
+        for (int x = chunk.x; x < chunk.x + chunk.w; ++x)
+            for (int y = chunk.y; y < chunk.y + chunk.h; ++y)
+                if (camera->vismap[y + x * map.height]) return true;
+        return false;
+    };
     std::set<std::pair<int, Chunk*>> chunksToBuild;
     for (int index = 0; index < chunks.size(); ++index) {
         auto& chunk = chunks[index];
         auto& dither = chunk.dithering[camera];
         if (ticks != dither.lastUpdateTick) {
             dither.lastUpdateTick = ticks;
-            for (int x = chunk.x; x < chunk.x + chunk.w; ++x) {
-                for (int y = chunk.y; y < chunk.y + chunk.h; ++y) {
-                    if (camera->vismap[y + x * map.height]) {
-                        if (ditheringDisabled) {
-                            dither.value = Chunk::Dither::MAX;
-                        } else {
-                            dither.value = std::min(Chunk::Dither::MAX, dither.value + 2);
-                        }
-                        goto end;
-                    }
-                }
-            }
-            if (ditheringDisabled) {
-                dither.value = 0;
+            if (visible(index)) {
+                dither.value = ditheringDisabled ? Chunk::Dither::MAX :
+                    std::min(Chunk::Dither::MAX, dither.value + 2);
             } else {
-                dither.value = std::max(0, dither.value - 2);
+                dither.value = ditheringDisabled ? 0 : std::max(0, dither.value - 2);
             }
-        end:;
         }
         if (dither.value) {
             if (chunk.isDirty(map)) {
@@ -2677,7 +2783,8 @@ void glDrawWorld(view_t* camera, int mode)
     // draw chunks
 #ifdef BARONY_PS3
     barony::render::cover::world.reset(!barony::scene_check::reference && mode==REALCOLORS &&
-        !intro && !std::strncmp(map.name,"The Labyrinth",13));
+        !intro && !std::strncmp(map.name,"The Labyrinth",13),
+        reinterpret_cast<const float*>(&camera->projview));
     if (barony::render::cover::world.recording) {
         worldShader.bind();
         for (auto& chunk : chunks) {

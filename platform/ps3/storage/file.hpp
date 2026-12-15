@@ -63,12 +63,15 @@ class FilePS3 final : public FileBase {
         // length. Avoid two remote seeks and a tell per mounted asset.
         char actual[1024];
         std::uint32_t bytes = 0;
-        if (mode == FileMode::READ &&
-                barony_lookup(path, actual, sizeof(actual), &bytes) == BARONY_FILE) {
-            file->stream = std::fopen(actual, "rb");
-            if (!file->stream) return nullptr;
-            file->length = bytes;
-            return file.release();
+        if (mode == FileMode::READ) {
+            const auto type = barony_lookup(path, actual, sizeof(actual), &bytes);
+            if (type == BARONY_MISSING) { errno = ENOENT; return nullptr; }
+            if (type == BARONY_FILE) {
+                file->stream = std::fopen(actual, "rb");
+                if (!file->stream) return nullptr;
+                file->length = bytes;
+                return file.release();
+            }
         }
 #endif
         file->stream = std::fopen(path, mode == FileMode::WRITE ? "wb" : "rb");
